@@ -1,0 +1,94 @@
+# pybroker
+
+A durable message broker written in pure Python. Producers publish messages to named queues,
+consumers receive and acknowledge them, and the broker keeps every unacknowledged message safe
+on disk so a crash does not lose work.
+
+> **Status: in development.** Features below are ticked only when they are built and tested.
+
+## Why this exists
+
+Systems like RabbitMQ, SQS and Kafka sit between the parts of an application so that a slow or
+broken part does not drag down the rest. This project rebuilds the core of that idea from
+scratch, to understand the hard parts: handling many connections, surviving crashes, and
+delivering messages reliably.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    P[Producers] --> S[Network server]
+    subgraph Broker
+        S --> R[Router]
+        R --> Q[Queues]
+        Q <--> W[(Write-ahead log)]
+        Q --> D[Dispatcher]
+    end
+    D -->|deliver| C[Consumers]
+    C -.->|ack| D
+```
+
+A message's trip: a producer sends it, the server reads it, the router picks a queue, the queue
+saves it to the log and holds it, the dispatcher delivers it, and the consumer's ack removes it.
+Details and crash behaviour are in [docs/architecture.md](docs/architecture.md).
+
+## Features
+
+Core
+- [ ] Length-prefixed wire protocol
+- [ ] Asyncio server handling many clients
+- [ ] Named queues with routing
+- [ ] Acks, nacks and redelivery
+- [ ] Python client library
+
+Reliability
+- [ ] Write-ahead log with checksums and crash recovery
+- [ ] Log compaction
+- [ ] Ack timeouts, retries with backoff, dead-letter queue
+- [ ] Prefetch limits and backpressure
+
+Extras
+- [ ] Topic routing and consumer groups
+- [ ] Stats endpoint
+- [ ] Benchmarks
+
+## Quickstart
+
+Target usage, **not implemented yet**:
+
+```python
+producer = await Producer.connect("127.0.0.1", 5555)
+await producer.publish("emails", {"to": "asha"})
+
+consumer = await Consumer.connect("127.0.0.1", 5555)
+async for message in consumer.subscribe("emails"):
+    send_email(message.body)
+    await message.ack()
+```
+
+Start the broker with `pybroker serve --port 5555`.
+
+## Project layout
+
+```
+src/pybroker/    the broker and client library
+tests/           unit and integration tests
+tests/crash/     tests that kill the broker mid-run
+benchmarks/      scripts behind the numbers in this README
+docs/            architecture, protocol and design decisions
+```
+
+## Development
+
+```
+python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -e ".[dev]"
+pytest
+```
+
+## Documentation
+
+- [Architecture and failure behaviour](docs/architecture.md)
+- [Wire protocol (draft)](docs/protocol.md)
+- [Design decisions](docs/decisions/)

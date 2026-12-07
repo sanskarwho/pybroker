@@ -1,0 +1,29 @@
+"""Broker settings in one place, so every component reads the same values.
+
+Defaults are chosen to be the safe option. Faster, riskier options (for example
+batching fsync calls) must be turned on deliberately and are documented in
+docs/architecture.md.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+# "always": fsync before acknowledging a publish (safest, slowest)
+# "batch":  fsync every few milliseconds (faster, can lose the last few messages in a crash)
+# "never":  leave it to the operating system (fastest, for benchmarks only)
+FsyncPolicy = Literal["always", "batch", "never"]
+
+
+@dataclass(frozen=True)
+class BrokerConfig:
+    """Immutable settings passed to every component at start-up."""
+
+    host: str = "127.0.0.1"
+    port: int = 5555  # use 0 in tests to let the OS pick a free port
+    data_dir: Path = Path("data")
+    fsync: FsyncPolicy = "always"
+    ack_timeout_seconds: float = 30.0
+    max_delivery_attempts: int = 5
