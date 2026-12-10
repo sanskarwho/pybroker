@@ -2,7 +2,8 @@
 
 Responsibility:
     - Framing: where one message ends and the next begins on a TCP stream.
-    - Encoding and decoding commands (PUBLISH, SUBSCRIBE, ACK, NACK) and replies.
+    - Encoding and decoding commands (HELLO, PUBLISH, SUBSCRIBE, ACK, NACK) and
+      replies (OK, ERR, DELIVER).
     - Rejecting malformed or oversized input with a clear error.
 
 Knows nothing about queues or disk. See docs/protocol.md for the format.
@@ -12,12 +13,24 @@ A frame is a 4-byte big-endian unsigned length followed by exactly that many byt
     +----------------------+---------------------------+
     | 4 bytes: body length | body: UTF-8 JSON object   |
     +----------------------+---------------------------+
+
+Typical use on the broker side::
+
+    body = await read_frame(reader, config.max_frame_bytes)
+    command = decode_command(body)                # raises ProtocolError if bad
+    writer.write(encode_frame(encode_reply(Ok(rid=command.rid))))
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
+import math
+import re
 import struct
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, TypeAlias, assert_never
 
 # ">I" = big-endian ("network order") unsigned 32-bit integer.
 _HEADER = struct.Struct(">I")
@@ -36,13 +49,19 @@ class ProtocolError(Exception):
     frame starts), so the only safe move is to disconnect. A non-fatal error means
     one frame had bad content but the frame boundaries are intact, so the
     connection can carry on after an ``ERR`` reply.
+
+    ``rid`` is the request id of the command that failed, when it could be read,
+    so the ``ERR`` reply can name the command it answers.
     """
 
-    def __init__(self, code: str, message: str, *, fatal: bool = False) -> None:
+    def __init__(
+        self, code: str, message: str, *, fatal: bool = False, rid: int | None = None
+    ) -> None:
         super().__init__(f"{code}: {message}")
         self.code = code
         self.message = message
         self.fatal = fatal
+        self.rid = rid
 
 
 class IncompleteFrame(ConnectionError):
@@ -99,3 +118,434 @@ async def read_frame(
         raise IncompleteFrame(
             f"stream ended after {len(exc.partial)} of {length} body bytes"
         ) from exc
+
+
+# --- Messages -----------------------------------------------------------------
+#
+# Every command a client sends carries ``rid``, a request id the client picks.
+# The broker copies it into the OK or ERR reply, so a client that has several
+# commands in flight (or is receiving DELIVER frames at the same time) can tell
+# which reply answers which command. DELIVER frames are not replies and have no rid.
+
+PROTOCOL_VERSION = 1
+SUPPORTED_VERSIONS = frozenset({PROTOCOL_VERSION})
+
+MAX_RID = 2**63 - 1
+MAX_PREFETCH = 65_535
+MAX_NAME_LENGTH = 255
+
+# Queue names and message ids. Queue names may become file names in the
+# write-ahead log, so only a safe character set is allowed, and names made only
+# of dots ("." and "..") are refused because they mean "this/parent directory".
+_NAME_RE = re.compile(rf"[A-Za-z0-9._-]{{1,{MAX_NAME_LENGTH}}}")
+
+# Any value JSON can represent. A message body can be any of these.
+JsonValue: TypeAlias = "None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]"
+
+
+@dataclass(frozen=True)
+class Hello:
+    """First command on a connection: says which protocol version the client speaks."""
+
+    rid: int
+    version: int = PROTOCOL_VERSION
+
+
+@dataclass(frozen=True)
+class Publish:
+    """Store ``body`` on ``queue``. The OK reply means it is safely stored.
+
+    ``id`` is optional and chosen by the producer. It is validated and passed
+    through, but not used yet: it exists so de-duplication of producer retries can
+    be added later without changing the protocol.
+    """
+
+    rid: int
+    queue: str
+    body: JsonValue
+    id: str | None = None
+
+
+@dataclass(frozen=True)
+class Subscribe:
+    """Start receiving DELIVER frames from ``queue``, at most ``prefetch`` unacked at once."""
+
+    rid: int
+    queue: str
+    prefetch: int
+
+
+@dataclass(frozen=True)
+class Ack:
+    """The consumer has finished with message ``id``; the broker may forget it."""
+
+    rid: int
+    id: str
+
+
+@dataclass(frozen=True)
+class Nack:
+    """The consumer gives message ``id`` back, to be redelivered if ``requeue``."""
+
+    rid: int
+    id: str
+    requeue: bool
+
+
+Command: TypeAlias = Hello | Publish | Subscribe | Ack | Nack
+
+
+@dataclass(frozen=True)
+class Ok:
+    """The command ``rid`` succeeded. ``id`` is set for PUBLISH, ``version`` for HELLO."""
+
+    rid: int
+    id: str | None = None
+    version: int | None = None
+
+
+@dataclass(frozen=True)
+class Err:
+    """The command failed. ``rid`` is None if the request id could not be read.
+
+    If ``fatal`` is true, the broker closes the connection after sending this.
+    """
+
+    rid: int | None
+    code: str
+    message: str
+    fatal: bool = False
+
+    @classmethod
+    def from_error(cls, error: ProtocolError) -> Err:
+        return cls(rid=error.rid, code=error.code, message=error.message, fatal=error.fatal)
+
+
+@dataclass(frozen=True)
+class Deliver:
+    """A message for a subscribed consumer. ``attempt`` starts at 1."""
+
+    queue: str
+    id: str
+    body: JsonValue
+    attempt: int
+
+
+Reply: TypeAlias = Ok | Err | Deliver
+
+
+# --- JSON parsing -------------------------------------------------------------
+#
+# Python's json module is lenient in ways a protocol must not be. Each hook
+# below closes one of those gaps.
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # json.loads would silently keep the last of two equal keys, so
+    # {"queue": "a", "queue": "b"} could mean different things to different parsers.
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ProtocolError("BAD_JSON", f"duplicate key {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_constant(name: str) -> Any:
+    # json.loads accepts NaN, Infinity and -Infinity, which are not valid JSON.
+    raise ProtocolError("BAD_JSON", f"{name} is not valid JSON")
+
+
+def _parse_finite_float(text: str) -> float:
+    # "1e999" is valid JSON syntax but becomes float("inf") in Python.
+    value = float(text)
+    if not math.isfinite(value):
+        raise ProtocolError("BAD_JSON", f"number {text} is too large")
+    return value
+
+
+def _loads(body: bytes) -> dict[str, Any]:
+    """Parse a frame body into a JSON object, or raise a non-fatal ProtocolError."""
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ProtocolError("BAD_JSON", f"body is not valid UTF-8: {exc.reason}") from exc
+    try:
+        value = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_constant,
+            parse_float=_parse_finite_float,
+        )
+    except (ValueError, RecursionError) as exc:
+        # ValueError covers syntax errors and over-long integers; RecursionError
+        # covers deeply nested input such as [[[[...]]]].
+        raise ProtocolError("BAD_JSON", f"body is not valid JSON: {exc}") from exc
+    if not isinstance(value, dict):
+        raise ProtocolError("BAD_JSON", "body must be a JSON object")
+    return value
+
+
+def _dumps(obj: dict[str, JsonValue]) -> bytes:
+    # allow_nan=False makes encoding fail rather than emit invalid JSON.
+    text = json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return text.encode("utf-8")
+
+
+# --- Field validation ---------------------------------------------------------
+
+
+def _bad(message: str) -> ProtocolError:
+    return ProtocolError("BAD_FIELD", message)
+
+
+def _check_keys(
+    obj: dict[str, Any], cmd: str, required: set[str], optional: set[str] | None = None
+) -> None:
+    present = obj.keys() - {"cmd"}
+    missing = required - present
+    if missing:
+        raise _bad(f"{cmd} is missing field(s): {', '.join(sorted(missing))}")
+    unknown = present - required - (optional or set())
+    if unknown:
+        raise _bad(f"{cmd} has unknown field(s): {', '.join(sorted(unknown))}")
+
+
+def _int(obj: dict[str, Any], key: str, *, minimum: int, maximum: int) -> int:
+    value = obj[key]
+    # bool is a subclass of int in Python, so True would pass isinstance(value, int).
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _bad(f"{key} must be an integer")
+    if not minimum <= value <= maximum:
+        raise _bad(f"{key} must be between {minimum} and {maximum}")
+    return value
+
+
+def _bool(obj: dict[str, Any], key: str) -> bool:
+    value = obj[key]
+    if not isinstance(value, bool):
+        raise _bad(f"{key} must be true or false")
+    return value
+
+
+def _str(obj: dict[str, Any], key: str) -> str:
+    value = obj[key]
+    if not isinstance(value, str):
+        raise _bad(f"{key} must be a string")
+    return value
+
+
+def _name(obj: dict[str, Any], key: str) -> str:
+    """A queue name or message id: 1-255 characters from [A-Za-z0-9._-], not all dots."""
+    value = _str(obj, key)
+    if not _NAME_RE.fullmatch(value):
+        raise _bad(
+            f"{key} must be 1 to {MAX_NAME_LENGTH} characters from A-Z, a-z, 0-9, '.', '_', '-'"
+        )
+    if not value.strip("."):
+        raise _bad(f"{key} cannot be made only of dots")
+    return value
+
+
+def _rid(obj: dict[str, Any]) -> int:
+    return _int(obj, "rid", minimum=0, maximum=MAX_RID)
+
+
+def _peek_rid(obj: dict[str, Any]) -> int | None:
+    """The request id if it is present and valid, else None. Never raises."""
+    try:
+        return _rid(obj) if "rid" in obj else None
+    except ProtocolError:
+        return None
+
+
+def _cmd(obj: dict[str, Any]) -> str:
+    cmd = obj.get("cmd")
+    if not isinstance(cmd, str):
+        raise _bad("cmd is missing or not a string")
+    return cmd
+
+
+# --- Commands: decode and encode ----------------------------------------------
+
+
+def _decode_hello(obj: dict[str, Any]) -> Hello:
+    _check_keys(obj, "HELLO", {"rid", "version"})
+    rid = _rid(obj)
+    version = _int(obj, "version", minimum=0, maximum=MAX_RID)
+    if version not in SUPPORTED_VERSIONS:
+        # Fatal: if we do not speak the same protocol, nothing else can be understood.
+        raise ProtocolError(
+            "UNSUPPORTED_VERSION",
+            f"version {version} is not supported (supported: {sorted(SUPPORTED_VERSIONS)})",
+            fatal=True,
+        )
+    return Hello(rid=rid, version=version)
+
+
+def _decode_publish(obj: dict[str, Any]) -> Publish:
+    _check_keys(obj, "PUBLISH", {"rid", "queue", "body"}, {"id"})
+    return Publish(
+        rid=_rid(obj),
+        queue=_name(obj, "queue"),
+        body=obj["body"],
+        id=_name(obj, "id") if "id" in obj else None,
+    )
+
+
+def _decode_subscribe(obj: dict[str, Any]) -> Subscribe:
+    _check_keys(obj, "SUBSCRIBE", {"rid", "queue", "prefetch"})
+    return Subscribe(
+        rid=_rid(obj),
+        queue=_name(obj, "queue"),
+        prefetch=_int(obj, "prefetch", minimum=1, maximum=MAX_PREFETCH),
+    )
+
+
+def _decode_ack(obj: dict[str, Any]) -> Ack:
+    _check_keys(obj, "ACK", {"rid", "id"})
+    return Ack(rid=_rid(obj), id=_name(obj, "id"))
+
+
+def _decode_nack(obj: dict[str, Any]) -> Nack:
+    _check_keys(obj, "NACK", {"rid", "id", "requeue"})
+    return Nack(rid=_rid(obj), id=_name(obj, "id"), requeue=_bool(obj, "requeue"))
+
+
+_COMMAND_DECODERS: dict[str, Callable[[dict[str, Any]], Command]] = {
+    "HELLO": _decode_hello,
+    "PUBLISH": _decode_publish,
+    "SUBSCRIBE": _decode_subscribe,
+    "ACK": _decode_ack,
+    "NACK": _decode_nack,
+}
+
+
+def decode_command(body: bytes) -> Command:
+    """Turn a frame body from a client into a Command.
+
+    Raises ProtocolError on any bad input. Its ``rid`` is filled in whenever the
+    request id could be read, so the ERR reply can name the failed command.
+    """
+    obj = _loads(body)
+    rid = _peek_rid(obj)
+    try:
+        cmd = _cmd(obj)
+        decoder = _COMMAND_DECODERS.get(cmd)
+        if decoder is None:
+            raise ProtocolError("UNKNOWN_COMMAND", f"unknown command {cmd!r}")
+        return decoder(obj)
+    except ProtocolError as exc:
+        exc.rid = rid
+        raise
+
+
+def encode_command(command: Command) -> bytes:
+    """Turn a Command into a frame body (pass the result to encode_frame)."""
+    obj: dict[str, JsonValue]
+    match command:
+        case Hello():
+            obj = {"cmd": "HELLO", "rid": command.rid, "version": command.version}
+        case Publish():
+            obj = {
+                "cmd": "PUBLISH",
+                "rid": command.rid,
+                "queue": command.queue,
+                "body": command.body,
+            }
+            if command.id is not None:
+                obj["id"] = command.id
+        case Subscribe():
+            obj = {
+                "cmd": "SUBSCRIBE",
+                "rid": command.rid,
+                "queue": command.queue,
+                "prefetch": command.prefetch,
+            }
+        case Ack():
+            obj = {"cmd": "ACK", "rid": command.rid, "id": command.id}
+        case Nack():
+            obj = {"cmd": "NACK", "rid": command.rid, "id": command.id, "requeue": command.requeue}
+        case _:
+            assert_never(command)
+    return _dumps(obj)
+
+
+# --- Replies: decode and encode -----------------------------------------------
+
+
+def _decode_ok(obj: dict[str, Any]) -> Ok:
+    _check_keys(obj, "OK", {"rid"}, {"id", "version"})
+    return Ok(
+        rid=_rid(obj),
+        id=_name(obj, "id") if "id" in obj else None,
+        version=_int(obj, "version", minimum=0, maximum=MAX_RID) if "version" in obj else None,
+    )
+
+
+def _decode_err(obj: dict[str, Any]) -> Err:
+    _check_keys(obj, "ERR", {"rid", "code", "message", "fatal"})
+    return Err(
+        rid=None if obj["rid"] is None else _rid(obj),
+        code=_str(obj, "code"),
+        message=_str(obj, "message"),
+        fatal=_bool(obj, "fatal"),
+    )
+
+
+def _decode_deliver(obj: dict[str, Any]) -> Deliver:
+    _check_keys(obj, "DELIVER", {"queue", "id", "body", "attempt"})
+    return Deliver(
+        queue=_name(obj, "queue"),
+        id=_name(obj, "id"),
+        body=obj["body"],
+        attempt=_int(obj, "attempt", minimum=1, maximum=MAX_RID),
+    )
+
+
+_REPLY_DECODERS: dict[str, Callable[[dict[str, Any]], Reply]] = {
+    "OK": _decode_ok,
+    "ERR": _decode_err,
+    "DELIVER": _decode_deliver,
+}
+
+
+def decode_reply(body: bytes) -> Reply:
+    """Turn a frame body from the broker into a Reply (used by the client library)."""
+    obj = _loads(body)
+    cmd = _cmd(obj)
+    decoder = _REPLY_DECODERS.get(cmd)
+    if decoder is None:
+        raise ProtocolError("UNKNOWN_COMMAND", f"unknown reply {cmd!r}")
+    return decoder(obj)
+
+
+def encode_reply(reply: Reply) -> bytes:
+    """Turn a Reply into a frame body (pass the result to encode_frame)."""
+    obj: dict[str, JsonValue]
+    match reply:
+        case Ok():
+            obj = {"cmd": "OK", "rid": reply.rid}
+            if reply.id is not None:
+                obj["id"] = reply.id
+            if reply.version is not None:
+                obj["version"] = reply.version
+        case Err():
+            obj = {
+                "cmd": "ERR",
+                "rid": reply.rid,
+                "code": reply.code,
+                "message": reply.message,
+                "fatal": reply.fatal,
+            }
+        case Deliver():
+            obj = {
+                "cmd": "DELIVER",
+                "queue": reply.queue,
+                "id": reply.id,
+                "body": reply.body,
+                "attempt": reply.attempt,
+            }
+        case _:
+            assert_never(reply)
+    return _dumps(obj)
