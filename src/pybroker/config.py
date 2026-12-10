@@ -27,3 +27,6 @@ class BrokerConfig:
     fsync: FsyncPolicy = "always"
     ack_timeout_seconds: float = 30.0
     max_delivery_attempts: int = 5
+    # Largest frame body the broker will read. Checked before the body is read, so a
+    # client cannot make the broker allocate a huge buffer by lying in the header.
+    max_frame_bytes: int = 1024 * 1024  # 1 MiB
