@@ -1,6 +1,9 @@
-# Wire protocol (draft)
+# Wire protocol, version 1
 
-Status: **draft.** Finalise when the network layer is built, and change it only through an ADR.
+Status: **v1.** Framing, encoding and validation are implemented in `src/pybroker/protocol.py`.
+The server behaviour described here (requiring `HELLO` first, closing the connection after a
+fatal error) arrives with the network server. Change this protocol only through an ADR; the
+decisions behind it are in [ADR 0002](decisions/0002-wire-protocol-v1.md).
 
 ## Framing
 
@@ -13,36 +16,115 @@ TCP is a stream of bytes with no built-in message boundaries, so every message i
 +----------------------+---------------------------+
 ```
 
-- The receiver reads 4 bytes, then reads exactly that many more bytes, then decodes.
-- A maximum frame size (proposed: 1 MiB) is enforced before reading the body, so a bad client
-  cannot make the broker allocate huge buffers.
-- A frame that is not valid JSON, or not an object, gets an `ERR` reply.
+- The receiver reads exactly 4 bytes, then exactly that many more, then decodes. A frame split
+  across several TCP packets is reassembled; several frames in one packet are separated.
+- The length counts the body only. It must be at least 1 and at most `max_frame_bytes`
+  (default 1 MiB, set in `BrokerConfig`). The limit is checked **before** the body is read, so a
+  client cannot make the broker allocate a huge buffer by lying in the header.
+- The stream ending between frames is a normal disconnect. The stream ending partway through a
+  frame means the peer died mid-write: the partial frame is discarded, never half-used.
 
-## Client to broker
+## Message format
 
-| Command | Fields | Reply |
+Every body is a JSON object with a `cmd` field naming the message. Encoding is compact UTF-8
+(`{"cmd":"ACK","rid":7,"id":"m1"}`), and non-ASCII text is sent as UTF-8, not `\u` escapes.
+
+### Request ids
+
+Every command from a client carries `rid`, an integer from 0 to 2^63-1 chosen by the client.
+The broker copies it into the `OK` or `ERR` that answers the command. This lets a client match
+replies to commands even when several commands are in flight or `DELIVER` frames arrive in
+between. The broker does not require rids to be unique; that is the client's business.
+
+### Client to broker
+
+| Command | Fields | Success reply |
 |---|---|---|
-| `PUBLISH` | `queue`, `body`, optional `id` | `OK` with the message `id`, or `ERR` |
-| `SUBSCRIBE` | `queue`, `prefetch` | `OK`, then `DELIVER` frames arrive |
-| `ACK` | `id` | `OK` |
-| `NACK` | `id`, `requeue` (true or false) | `OK` |
+| `HELLO` | `rid`, `version` (must be `1`) | `OK` with `version` |
+| `PUBLISH` | `rid`, `queue`, `body`, optional `id` | `OK` with the message `id` |
+| `SUBSCRIBE` | `rid`, `queue`, `prefetch` (1 to 65535) | `OK`, then `DELIVER` frames arrive |
+| `ACK` | `rid`, `id` | `OK` |
+| `NACK` | `rid`, `id`, `requeue` (`true` or `false`) | `OK` |
+
+- `HELLO` must be the first command on a connection. It is how a future version 2 broker and a
+  version 1 client find out they cannot talk, instead of misreading each other.
+- `body` can be any JSON value: object, array, string, number, boolean or `null`. Raw bytes are
+  not supported in v1; a client can base64-encode them into a string.
+- `id` on `PUBLISH` is an optional producer-chosen message id. It is validated and passed through
+  but not yet used. It exists so the broker can later drop duplicates caused by producer retries
+  (see the crash table in `architecture.md`) without a protocol change.
+- The `OK` for `PUBLISH` is the promise that the message is safely stored.
 
 Example:
 
 ```json
-{"cmd": "PUBLISH", "queue": "emails", "body": {"to": "asha"}}
+{"cmd": "PUBLISH", "rid": 1, "queue": "emails", "body": {"to": "asha"}}
 ```
 
-## Broker to client
+### Broker to client
 
-| Frame | Fields | Meaning |
+| Message | Fields | Meaning |
 |---|---|---|
-| `OK` | command-specific | The command succeeded. For `PUBLISH`, the message is safely stored. |
-| `ERR` | `code`, `message` | The command failed. The connection stays open unless the error is fatal. |
-| `DELIVER` | `queue`, `id`, `body`, `attempt` | A message for a subscribed consumer. Must be answered with `ACK` or `NACK`. |
+| `OK` | `rid`, plus `id` (for `PUBLISH`) or `version` (for `HELLO`) | The command succeeded. |
+| `ERR` | `rid` (or `null`), `code`, `message`, `fatal` | The command failed. See below. |
+| `DELIVER` | `queue`, `id`, `body`, `attempt` (starts at 1) | A message for a subscriber. Answer with `ACK` or `NACK`. Has no `rid`: it answers no command. |
 
-## Open questions
+## Validation
 
-- Binary bodies: JSON cannot carry raw bytes. Options are base64 or a second frame type.
-- Protocol version handshake on connect.
-- Whether replies carry a request id so a client can have several commands in flight.
+Decoding is strict. A message that breaks any of these rules is rejected:
+
+- The body must be valid UTF-8 and valid JSON, and must be an object.
+- No duplicate keys, at any depth. Different parsers resolve duplicates differently, so
+  `{"queue":"a","queue":"b"}` could mean different things to different components.
+- No `NaN`, `Infinity` or numbers too large to be a finite float (for example `1e999`). Python's
+  `json` module accepts these by default; standard JSON does not.
+- Every required field is present and there are no unknown fields, so a typo like `"requeu"`
+  is an error instead of being silently ignored.
+- Integers must be real integers: `1.0` and `true` are refused where an integer is expected.
+  (In Python `True` counts as an int, so this needs an explicit check.)
+- Booleans must be `true` or `false`, not `0` or `1`.
+- Queue names and message ids are 1 to 255 characters from `A-Z a-z 0-9 . _ -`, and cannot be
+  made only of dots. Queue names may become file names in the write-ahead log, so `..` and `/`
+  must never get through.
+
+## Errors
+
+`ERR` carries a machine-readable `code`, a human-readable `message`, and `fatal`.
+
+| Code | Fatal | When |
+|---|---|---|
+| `BAD_FRAME` | yes | The frame length is 0. |
+| `FRAME_TOO_LARGE` | yes | The frame length is over `max_frame_bytes`. |
+| `UNSUPPORTED_VERSION` | yes | `HELLO` asked for a version the broker does not speak. |
+| `BAD_JSON` | no | The body is not UTF-8, not JSON, not an object, or breaks a JSON rule above. |
+| `UNKNOWN_COMMAND` | no | `cmd` names no known command. |
+| `BAD_FIELD` | no | A field is missing, unknown, of the wrong type, or out of range. |
+
+Later components will add their own codes (for example for an unknown message id on `ACK`).
+
+**Fatal versus non-fatal.** A framing error means the broker can no longer tell where the next
+frame starts, so the only safe move is to send `ERR` with `fatal: true` and close the
+connection. A content error means one frame was bad but the frame boundaries are intact, so the
+broker replies `ERR` and the connection carries on. An unsupported version is fatal because
+nothing else on the connection could be understood.
+
+`rid` in `ERR` is the request id of the failed command when it could be read, and `null` when it
+could not (for example, the body was not JSON).
+
+## Disconnects and crashes
+
+- If the connection drops before a client sees the reply to a command, the outcome of that
+  command is unknown: it may or may not have been applied. The client retries it. For `PUBLISH`
+  that can create a duplicate, which is allowed under at-least-once delivery
+  ([ADR 0001](decisions/0001-at-least-once-delivery.md)); producer `id`s will later let the
+  broker drop it.
+- A half-received frame from a client that died is discarded, so a half-sent `PUBLISH` is never
+  stored.
+- Request ids are what make this workable: after a disconnect, the client knows exactly which
+  commands never got an `OK`.
+
+## Not in v1
+
+- Binary bodies (use base64 inside a JSON string for now).
+- Authentication and TLS (roadmap, layer 3).
+- Using producer `id`s for de-duplication (accepted on the wire, not acted on yet).
