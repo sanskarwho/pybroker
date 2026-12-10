@@ -60,7 +60,9 @@ The benchmark numbers in the README must always state which policy was used.
 
 ## Open questions
 
-- Producer-supplied message ids and de-duplication window.
+- De-duplication window for producer-supplied message ids. The protocol already accepts an
+  optional `id` on `PUBLISH` ([ADR 0002](decisions/0002-wire-protocol-v1.md)); the broker does
+  not use it yet.
 - One log file for all queues, or one per queue?
 - Log segment size and when compaction runs.
 - Whether consumers pull or the broker pushes (draft assumes push with a prefetch limit).

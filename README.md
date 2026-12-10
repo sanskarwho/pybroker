@@ -90,5 +90,5 @@ pytest
 ## Documentation
 
 - [Architecture and failure behaviour](docs/architecture.md)
-- [Wire protocol (draft)](docs/protocol.md)
+- [Wire protocol](docs/protocol.md)
 - [Design decisions](docs/decisions/)
