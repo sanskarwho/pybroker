@@ -2,11 +2,142 @@
 
 Responsibility:
     - Listen on a TCP port and accept many clients at once (asyncio).
-    - Read frames from each connection, hand decoded commands to the router,
-      and write replies back.
-    - Detect disconnects and tell the dispatcher, so unacked messages are returned.
+    - Read frames from each connection, require HELLO, hand every other command
+      to a CommandHandler, and write the reply back.
+    - Tell the handler when a connection ends, so unacked messages can be returned.
 
-Does not decide where a message goes and does not store anything.
-
-Status: not implemented.
+Does not decide where a message goes and does not store anything, so a crash of
+the broker loses nothing here: clients just see their connections drop.
 """
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Protocol, TypeAlias
+
+from pybroker.config import BrokerConfig
+from pybroker.protocol import (
+    Ack,
+    Err,
+    Hello,
+    Nack,
+    Ok,
+    ProtocolError,
+    Publish,
+    Reply,
+    Subscribe,
+    decode_command,
+    encode_frame,
+    encode_reply,
+    read_frame,
+)
+
+logger = logging.getLogger(__name__)
+
+# The commands the server passes on. HELLO is about the connection itself, so the
+# server answers it and nobody else sees it.
+HandledCommand: TypeAlias = Publish | Subscribe | Ack | Nack
+
+
+class CommandHandler(Protocol):
+    """What the server hands commands to. The router and dispatcher will sit behind this."""
+
+    async def handle(self, connection: Connection, command: HandledCommand) -> Ok | Err:
+        """Carry out ``command`` and return the reply to send.
+
+        Do not call ``connection.send`` from inside this method for messages that
+        must follow the reply (DELIVER after SUBSCRIBE): they would arrive first.
+        """
+        ...
+
+    async def disconnected(self, connection: Connection) -> None:
+        """``connection`` has ended. Called exactly once for every connection served."""
+        ...
+
+
+class Connection:
+    """One client. Its identity (``is``, hashing) is how other components remember it."""
+
+    def __init__(self, writer: asyncio.StreamWriter) -> None:
+        self._writer = writer
+        self._send_lock = asyncio.Lock()
+        self.peer = writer.get_extra_info("peername")
+
+    async def send(self, reply: Reply) -> None:
+        """Write one frame, waiting if the client is slow to read.
+
+        Returning does not mean the client received it, only that it was handed to
+        the network. Raises ConnectionError if the connection is already closed.
+        """
+        async with self._send_lock:
+            if self._writer.is_closing():
+                raise ConnectionResetError("connection is closed")
+            self._writer.write(encode_frame(encode_reply(reply)))
+            await self._writer.drain()
+
+
+class Server:
+    """Accepts clients and runs one read-handle-reply loop for each."""
+
+    def __init__(self, config: BrokerConfig, handler: CommandHandler) -> None:
+        self._config = config
+        self._handler = handler
+        self._server: asyncio.Server | None = None
+
+    @property
+    def port(self) -> int:
+        """The port actually listened on (useful when the config asked for port 0)."""
+        if self._server is None:
+            raise RuntimeError("the server has not been started")
+        port: int = self._server.sockets[0].getsockname()[1]
+        return port
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._serve, self._config.host, self._config.port)
+        logger.info("listening on %s:%s", self._config.host, self.port)
+
+    async def close(self) -> None:
+        """Stop accepting new connections."""
+        if self._server is None:
+            return
+        self._server.close()
+        await self._server.wait_closed()
+
+    async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        connection = Connection(writer)
+        try:
+            await self._converse(connection, reader)
+        finally:
+            await self._handler.disconnected(connection)
+            writer.close()
+
+    async def _converse(self, connection: Connection, reader: asyncio.StreamReader) -> None:
+        """Handle one command at a time, so replies and effects keep the client's order."""
+        greeted = False
+        while True:
+            reply: Ok | Err
+            try:
+                body = await read_frame(reader, self._config.max_frame_bytes)
+                if body is None:
+                    return
+                command = decode_command(body)
+                if not greeted and not isinstance(command, Hello):
+                    raise ProtocolError(
+                        "HELLO_REQUIRED",
+                        "the first command on a connection must be HELLO",
+                        fatal=True,
+                        rid=command.rid,
+                    )
+            except ProtocolError as exc:
+                reply = Err.from_error(exc)
+            else:
+                if isinstance(command, Hello):
+                    greeted = True
+                    reply = Ok(rid=command.rid, version=command.version)
+                else:
+                    reply = await self._handler.handle(connection, command)
+
+            await connection.send(reply)
+            if isinstance(reply, Err) and reply.fatal:
+                return

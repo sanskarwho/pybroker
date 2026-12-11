@@ -1,0 +1,237 @@
+"""The network server, tested over real sockets with a fake command handler."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
+
+import pytest
+
+from pybroker.config import BrokerConfig
+from pybroker.protocol import (
+    Ack,
+    Command,
+    Err,
+    Hello,
+    Nack,
+    Ok,
+    Publish,
+    Reply,
+    Subscribe,
+    decode_reply,
+    encode_command,
+    encode_frame,
+    read_frame,
+)
+from pybroker.server import Connection, HandledCommand, Server
+
+TIMEOUT = 5.0  # no test should ever wait this long; it turns a hang into a failure
+
+
+class FakeHandler:
+    """Records what the server hands on. PUBLISH to the "slow" queue waits for ``release``."""
+
+    def __init__(self) -> None:
+        self.commands: list[HandledCommand] = []
+        self.connections: list[Connection] = []
+        self.gone: list[Connection] = []
+        self.release = asyncio.Event()
+
+    async def handle(self, connection: Connection, command: HandledCommand) -> Ok | Err:
+        self.connections.append(connection)
+        self.commands.append(command)
+        if isinstance(command, Publish):
+            if command.queue == "slow":
+                await self.release.wait()
+            return Ok(rid=command.rid, id=f"m{len(self.commands)}")
+        return Ok(rid=command.rid)
+
+    async def disconnected(self, connection: Connection) -> None:
+        self.gone.append(connection)
+
+
+class Client:
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.reader = reader
+        self.writer = writer
+
+    async def send(self, command: Command) -> None:
+        self.writer.write(encode_frame(encode_command(command)))
+        await self.writer.drain()
+
+    async def send_raw(self, data: bytes) -> None:
+        self.writer.write(data)
+        await self.writer.drain()
+
+    async def receive(self) -> Reply | None:
+        """The next reply, or None if the server closed the connection."""
+        async with asyncio.timeout(TIMEOUT):
+            body = await read_frame(self.reader)
+        return None if body is None else decode_reply(body)
+
+    async def hello(self) -> None:
+        await self.send(Hello(rid=0))
+        assert await self.receive() == Ok(rid=0, version=1)
+
+
+Connect = Callable[[], Awaitable[Client]]
+
+
+async def wait_until(condition: Callable[[], bool]) -> None:
+    async with asyncio.timeout(TIMEOUT):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+@pytest.fixture
+def handler() -> FakeHandler:
+    return FakeHandler()
+
+
+@pytest.fixture
+async def server(config: BrokerConfig, handler: FakeHandler) -> AsyncIterator[Server]:
+    server = Server(config, handler)
+    await server.start()
+    yield server
+    async with asyncio.timeout(TIMEOUT):
+        await server.close()
+
+
+@pytest.fixture
+async def connect(server: Server) -> AsyncIterator[Connect]:
+    clients: list[Client] = []
+
+    async def _connect() -> Client:
+        client = Client(*await asyncio.open_connection("127.0.0.1", server.port))
+        clients.append(client)
+        return client
+
+    yield _connect
+    for client in clients:
+        client.writer.close()
+
+
+# --- Handshake and dispatch ---------------------------------------------------
+
+
+async def test_hello_is_answered_by_the_server_itself(
+    connect: Connect, handler: FakeHandler
+) -> None:
+    client = await connect()
+    await client.send(Hello(rid=42))
+    assert await client.receive() == Ok(rid=42, version=1)
+    assert handler.commands == []
+
+
+async def test_commands_are_handed_on_and_replies_come_back(
+    connect: Connect, handler: FakeHandler
+) -> None:
+    client = await connect()
+    await client.hello()
+    commands: list[HandledCommand] = [
+        Publish(rid=1, queue="emails", body={"to": "asha"}),
+        Subscribe(rid=2, queue="emails", prefetch=10),
+        Ack(rid=3, id="m1"),
+        Nack(rid=4, id="m1", requeue=True),
+    ]
+    for command in commands:
+        await client.send(command)
+        reply = await client.receive()
+        assert isinstance(reply, Ok)
+        assert reply.rid == command.rid
+    assert handler.commands == commands
+
+
+async def test_second_hello_is_harmless(connect: Connect) -> None:
+    client = await connect()
+    await client.hello()
+    await client.hello()
+
+
+async def test_frame_arriving_one_byte_at_a_time(connect: Connect) -> None:
+    client = await connect()
+    for byte in encode_frame(encode_command(Hello(rid=1))):
+        await client.send_raw(bytes([byte]))
+        await asyncio.sleep(0)
+    assert await client.receive() == Ok(rid=1, version=1)
+
+
+async def test_several_frames_in_one_write_are_answered_in_order(
+    connect: Connect, handler: FakeHandler
+) -> None:
+    client = await connect()
+    commands = [Hello(rid=0)] + [Publish(rid=n, queue="q", body=n) for n in range(1, 21)]
+    await client.send_raw(b"".join(encode_frame(encode_command(c)) for c in commands))
+    replies = [await client.receive() for _ in commands]
+    assert [r.rid for r in replies if isinstance(r, Ok)] == list(range(21))
+    assert handler.commands == commands[1:]
+
+
+async def test_one_stalled_client_does_not_block_the_others(
+    connect: Connect, handler: FakeHandler
+) -> None:
+    stalled = await connect()
+    await stalled.hello()
+    await stalled.send(Publish(rid=1, queue="slow", body=None))
+    await wait_until(lambda: len(handler.commands) == 1)
+
+    others = [await connect() for _ in range(20)]
+    for number, client in enumerate(others):
+        await client.hello()
+        await client.send(Publish(rid=number, queue="fast", body=None))
+    for number, client in enumerate(others):
+        reply = await client.receive()
+        assert isinstance(reply, Ok)
+        assert reply.rid == number
+
+    handler.release.set()
+    reply = await stalled.receive()
+    assert isinstance(reply, Ok)
+    assert reply.rid == 1
+
+
+# --- Bad input ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("body", "code", "rid"),
+    [
+        (b"not json", "BAD_JSON", None),
+        (b'{"cmd":"DANCE","rid":5}', "UNKNOWN_COMMAND", 5),
+        (b'{"cmd":"ACK","rid":6}', "BAD_FIELD", 6),
+    ],
+)
+async def test_bad_content_gets_an_error_and_the_connection_survives(
+    connect: Connect, handler: FakeHandler, body: bytes, code: str, rid: int | None
+) -> None:
+    client = await connect()
+    await client.hello()
+    await client.send_raw(encode_frame(body))
+    reply = await client.receive()
+    assert isinstance(reply, Err)
+    assert (reply.code, reply.rid, reply.fatal) == (code, rid, False)
+    assert handler.commands == []
+
+    await client.send(Ack(rid=7, id="m1"))
+    assert await client.receive() == Ok(rid=7)
+
+
+@pytest.mark.parametrize(
+    ("frame", "code"),
+    [
+        (b"\x00\x00\x00\x00", "BAD_FRAME"),
+        (b"\xff\xff\xff\xff", "FRAME_TOO_LARGE"),
+        (encode_frame(b'{"cmd":"HELLO","rid":1,"version":99}'), "UNSUPPORTED_VERSION"),
+        (encode_frame(b'{"cmd":"ACK","rid":1,"id":"m1"}'), "HELLO_REQUIRED"),
+    ],
+)
+async def test_fatal_errors_are_reported_then_the_connection_closes(
+    connect: Connect, handler: FakeHandler, frame: bytes, code: str
+) -> None:
+    client = await connect()
+    await client.send_raw(frame)
+    reply = await client.receive()
+    assert isinstance(reply, Err)
+    assert (reply.code, reply.fatal) == (code, True)
+    assert await client.receive() is None
+    assert handler.commands == []
