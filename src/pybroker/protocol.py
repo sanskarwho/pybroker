@@ -80,8 +80,7 @@ def encode_frame(body: bytes) -> bytes:
         raise ValueError(f"frame body of {len(body)} bytes does not fit a 4-byte length")
     return _HEADER.pack(len(body)) + body
 
-#This is used to initially read the specifed number of bytes to be read in the "reader parameter",
-#them once we have the number of bytes to read ,we then read the specified number of bytes from the reader parameter.
+"read_frame reads one message from a client's connection. It first reads the 4-byte header from the reader, which tells it how many bytes the message body has. It checks that this length isn't zero or over the size limit, then reads exactly that many bytes from the reader and returns them as the body. If the client disconnects cleanly between messages, it returns None, and if the connection breaks halfway through a message, it raises IncompleteFrame."
 async def read_frame(
     reader: asyncio.StreamReader, max_size: int = DEFAULT_MAX_FRAME_BYTES
 ) -> bytes | None:
@@ -195,7 +194,7 @@ class Nack:
 
 Command: TypeAlias = Hello | Publish | Subscribe | Ack | Nack
 
-
+#These are by the broker
 @dataclass(frozen=True)
 class Ok:
     """The command ``rid`` succeeded. ``id`` is set for PUBLISH, ``version`` for HELLO."""
