@@ -35,6 +35,9 @@ from pybroker.protocol import (
 
 logger = logging.getLogger(__name__)
 
+# After a fatal ERR, how long to keep discarding the client's input before closing.
+_LINGER_SECONDS = 1.0
+
 # The commands the server passes on. HELLO is about the connection itself, so the
 # server answers it and nobody else sees it.
 HandledCommand: TypeAlias = Publish | Subscribe | Ack | Nack
@@ -54,6 +57,10 @@ class CommandHandler(Protocol):
     async def disconnected(self, connection: Connection) -> None:
         """``connection`` has ended. Called exactly once for every connection served."""
         ...
+
+
+class _HandlerError(Exception):
+    """The CommandHandler raised. The original exception is the cause."""
 
 
 class Connection:
@@ -107,20 +114,36 @@ class Server:
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         connection = Connection(writer)
         try:
-            await self._converse(connection, reader)
+            if await self._converse(connection, reader):
+                await _discard_input(reader, writer)
+        except OSError as exc:
+            # The client vanished: reset, broken pipe, or died halfway through a
+            # frame (IncompleteFrame). Normal on a network, so not worth a traceback.
+            logger.info("connection from %s lost: %s", connection.peer, exc)
+        except Exception:
+            logger.exception("closing the connection from %s after an error", connection.peer)
         finally:
-            await self._handler.disconnected(connection)
+            try:
+                await self._handler.disconnected(connection)
+            except Exception:
+                logger.exception("handler failed while disconnecting %s", connection.peer)
             writer.close()
 
-    async def _converse(self, connection: Connection, reader: asyncio.StreamReader) -> None:
-        """Handle one command at a time, so replies and effects keep the client's order."""
+    async def _converse(self, connection: Connection, reader: asyncio.StreamReader) -> bool:
+        """Handle one command at a time, so replies and effects keep the client's order.
+
+        Returns False if the client ended the stream and True if we sent a fatal
+        ERR. An exception from the handler propagates, which closes the connection
+        with no reply: the command may have half happened, so an ERR saying it
+        failed could be a lie. The client must treat the outcome as unknown.
+        """
         greeted = False
         while True:
             reply: Ok | Err
             try:
                 body = await read_frame(reader, self._config.max_frame_bytes)
                 if body is None:
-                    return
+                    return False
                 command = decode_command(body)
                 if not greeted and not isinstance(command, Hello):
                     raise ProtocolError(
@@ -136,8 +159,30 @@ class Server:
                     greeted = True
                     reply = Ok(rid=command.rid, version=command.version)
                 else:
-                    reply = await self._handler.handle(connection, command)
+                    try:
+                        reply = await self._handler.handle(connection, command)
+                    except Exception as exc:
+                        # Wrapped so that a handler's OSError (a full disk, say) is
+                        # not mistaken for the client disconnecting and hidden.
+                        raise _HandlerError(f"handler failed on {type(command).__name__}") from exc
 
             await connection.send(reply)
             if isinstance(reply, Err) and reply.fatal:
-                return
+                return True
+
+
+async def _discard_input(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """Let a fatal ERR reach the client before the socket is closed.
+
+    Closing a socket that still has unread input makes the operating system reset
+    the connection, which can destroy the ERR before the client reads it. So we
+    stop sending, then read and throw away what is coming, for a limited time.
+    """
+    if writer.can_write_eof():
+        writer.write_eof()
+    try:
+        async with asyncio.timeout(_LINGER_SECONDS):
+            while await reader.read(65536):
+                pass
+    except TimeoutError:
+        pass

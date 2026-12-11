@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import replace
 
 import pytest
 
@@ -29,7 +31,10 @@ TIMEOUT = 5.0  # no test should ever wait this long; it turns a hang into a fail
 
 
 class FakeHandler:
-    """Records what the server hands on. PUBLISH to the "slow" queue waits for ``release``."""
+    """Records what the server hands on.
+
+    PUBLISH to the "slow" queue waits for ``release``; to the "broken" queue it raises.
+    """
 
     def __init__(self) -> None:
         self.commands: list[HandledCommand] = []
@@ -43,6 +48,8 @@ class FakeHandler:
         if isinstance(command, Publish):
             if command.queue == "slow":
                 await self.release.wait()
+            if command.queue == "broken":
+                raise OSError("disk full")
             return Ok(rid=command.rid, id=f"m{len(self.commands)}")
         return Ok(rid=command.rid)
 
@@ -235,3 +242,115 @@ async def test_fatal_errors_are_reported_then_the_connection_closes(
     assert (reply.code, reply.fatal) == (code, True)
     assert await client.receive() is None
     assert handler.commands == []
+
+
+async def test_error_arrives_even_if_the_oversized_body_was_already_sent(
+    connect: Connect,
+) -> None:
+    client = await connect()
+    await client.send_raw(b"\xff\xff\xff\xff" + b"x" * 500_000)
+    reply = await client.receive()
+    assert isinstance(reply, Err)
+    assert reply.code == "FRAME_TOO_LARGE"
+    assert await client.receive() is None
+
+
+async def test_configured_frame_limit_is_used(config: BrokerConfig, handler: FakeHandler) -> None:
+    server = Server(replace(config, max_frame_bytes=10), handler)
+    await server.start()
+    client = Client(*await asyncio.open_connection("127.0.0.1", server.port))
+    try:
+        await client.send(Hello(rid=1))
+        reply = await client.receive()
+        assert isinstance(reply, Err)
+        assert reply.code == "FRAME_TOO_LARGE"
+    finally:
+        client.writer.close()
+        await server.close()
+
+
+# --- Disconnects and failures -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "unfinished",
+    [
+        b"",  # a clean disconnect
+        b"\x00\x00",  # half a header
+        encode_frame(encode_command(Publish(rid=1, queue="q", body="x")))[:-3],  # half a body
+    ],
+)
+async def test_disconnect_is_reported_once_and_half_a_frame_is_never_used(
+    connect: Connect, handler: FakeHandler, unfinished: bytes
+) -> None:
+    client = await connect()
+    await client.hello()
+    await client.send(Ack(rid=1, id="m1"))
+    assert await client.receive() == Ok(rid=1)
+
+    await client.send_raw(unfinished)
+    client.writer.close()
+    await wait_until(lambda: bool(handler.gone))
+    await asyncio.sleep(0.05)
+    assert handler.gone == handler.connections
+    assert handler.commands == [Ack(rid=1, id="m1")]
+
+
+async def test_client_resetting_the_connection_is_not_an_error(
+    connect: Connect, handler: FakeHandler, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = await connect()
+    await client.hello()
+    await client.send(Publish(rid=1, queue="slow", body=None))
+    await wait_until(lambda: bool(handler.commands))
+
+    client.writer.transport.abort()  # reset while the broker is still working
+    await asyncio.sleep(0.05)
+    handler.release.set()
+    await wait_until(lambda: bool(handler.gone))
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+async def test_handler_failure_closes_without_a_reply(
+    connect: Connect, handler: FakeHandler, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = await connect()
+    await client.hello()
+    await client.send(Publish(rid=1, queue="broken", body=None))
+    assert await client.receive() is None  # no OK and no ERR: the outcome is unknown
+    await wait_until(lambda: bool(handler.gone))
+    assert "disk full" in caplog.text
+
+    other = await connect()  # the server itself carries on
+    await other.hello()
+
+
+async def test_failure_in_disconnected_does_not_hurt_the_server(
+    connect: Connect, handler: FakeHandler, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def explode(connection: Connection) -> None:
+        raise RuntimeError("boom")
+
+    handler.disconnected = explode  # type: ignore[method-assign]
+    client = await connect()
+    await client.hello()
+    client.writer.close()
+    await wait_until(lambda: "boom" in caplog.text)
+
+    other = await connect()
+    await other.hello()
+
+
+async def test_sending_on_a_closed_connection_raises(
+    connect: Connect, handler: FakeHandler
+) -> None:
+    client = await connect()
+    await client.hello()
+    await client.send(Ack(rid=1, id="m1"))
+    assert await client.receive() == Ok(rid=1)
+    client.writer.close()
+    await wait_until(lambda: bool(handler.gone))
+    await asyncio.sleep(0.05)
+
+    with pytest.raises(ConnectionError):
+        await handler.connections[0].send(Ok(rid=2))
