@@ -1,7 +1,8 @@
 # Architecture
 
-Status: **design draft.** Nothing described here is built yet. Update this file as each piece
-lands, and record any changed decision as an ADR in `docs/decisions/`.
+Status: **in progress.** The wire protocol and the network server are built; everything else here
+is still a design draft. Update this file as each piece lands, and record any changed decision as
+an ADR in `docs/decisions/`.
 
 ## Components
 
@@ -13,6 +14,31 @@ lands, and record any changed decision as an ADR in `docs/decisions/`.
 | Queues | Hold waiting and in-flight messages | router, storage, dispatcher |
 | Storage | Write-ahead log, recovery, compaction | queues |
 | Dispatcher | Delivers, tracks acks, retries, dead letters | queues, server |
+
+## Network server
+
+Built in `src/pybroker/server.py`. Each connection is one asyncio task that loops: read a frame,
+decode it, handle it, write the reply. It answers `HELLO` itself and passes every other command to
+a `CommandHandler`, which has two methods:
+
+- `handle(connection, command)` returns the `OK` or `ERR` to send.
+- `disconnected(connection)` is called once when a connection ends for any reason, so that its
+  unacked messages can be returned.
+
+`connection.send(...)` is how a message that answers no command (`DELIVER`) will be pushed.
+
+| Choice | Why | Cost |
+|---|---|---|
+| One command at a time per connection | Keeps a producer's messages in order and stops one client piling up work | A slow command stalls that connection (not the others) |
+| Wait for `drain()` after each write | A client that does not read its replies stops being read from | `send` can block, so a caller must not let one slow consumer hold up the rest |
+| No reply when the handler raises | An `ERR` could claim failure for something that partly happened | The client only learns "unknown" |
+
+The server stores nothing, so a broker crash loses nothing here: clients see their connections
+drop, and treat any command without a reply as unknown.
+
+Known gaps: there is no limit on the number of connections and no idle timeout, so a client that
+sends half a frame and stalls keeps its connection open. `pybroker serve` does not start the
+server yet, because there is no real handler to give it.
 
 ## Life of a message
 
