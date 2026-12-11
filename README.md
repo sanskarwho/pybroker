@@ -35,7 +35,7 @@ Details and crash behaviour are in [docs/architecture.md](docs/architecture.md).
 ## Features
 
 Core
-- [ ] Length-prefixed wire protocol
+- [x] Length-prefixed wire protocol
 - [ ] Asyncio server handling many clients
 - [ ] Named queues with routing
 - [ ] Acks, nacks and redelivery
