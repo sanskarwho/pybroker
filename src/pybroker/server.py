@@ -37,6 +37,8 @@ logger = logging.getLogger(__name__)
 
 # After a fatal ERR, how long to keep discarding the client's input before closing.
 _LINGER_SECONDS = 1.0
+# How long a closing connection may take to flush before it is cut off.
+_CLOSE_TIMEOUT_SECONDS = 1.0
 
 # The commands the server passes on. HELLO is about the connection itself, so the
 # server answers it and nobody else sees it.
@@ -91,6 +93,9 @@ class Server:
         self._config = config
         self._handler = handler
         self._server: asyncio.Server | None = None
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._cleaning_up: set[asyncio.Task[None] | None] = set()
+        self._closing = False
 
     @property
     def port(self) -> int:
@@ -101,15 +106,43 @@ class Server:
         return port
 
     async def start(self) -> None:
-        self._server = await asyncio.start_server(self._serve, self._config.host, self._config.port)
+        self._closing = False
+        self._server = await asyncio.start_server(
+            self._accept, self._config.host, self._config.port
+        )
         logger.info("listening on %s:%s", self._config.host, self.port)
 
     async def close(self) -> None:
-        """Stop accepting new connections."""
+        """Stop listening, end every connection, and wait until that is done.
+
+        A command still being handled is cancelled and gets no reply, so its
+        client sees the same "outcome unknown" as after a crash.
+        """
         if self._server is None:
             return
+        self._closing = True
         self._server.close()
+        tasks = list(self._tasks)
+        for task in tasks:
+            # A connection that is already ending is left to finish: cancelling it
+            # would cut handler.disconnected() off halfway.
+            if task not in self._cleaning_up:
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await self._server.wait_closed()
+
+    def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        # We create the task ourselves, instead of giving asyncio a coroutine, so
+        # that close() knows about every connection from the moment it is accepted.
+        if self._closing:
+            writer.close()
+            return
+        task = asyncio.create_task(self._serve(reader, writer))
+        self._tasks.add(task)  # the event loop alone keeps only a weak reference
+        task.add_done_callback(self._tasks.discard)
+        task.add_done_callback(self._cleaning_up.discard)
+        # Covers a task cancelled before it ran at all, so _serve never closed it.
+        task.add_done_callback(lambda _: writer.close())
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         connection = Connection(writer)
@@ -123,11 +156,12 @@ class Server:
         except Exception:
             logger.exception("closing the connection from %s after an error", connection.peer)
         finally:
+            self._cleaning_up.add(asyncio.current_task())
             try:
                 await self._handler.disconnected(connection)
             except Exception:
                 logger.exception("handler failed while disconnecting %s", connection.peer)
-            writer.close()
+            await _close(writer)
 
     async def _converse(self, connection: Connection, reader: asyncio.StreamReader) -> bool:
         """Handle one command at a time, so replies and effects keep the client's order.
@@ -169,6 +203,16 @@ class Server:
             await connection.send(reply)
             if isinstance(reply, Err) and reply.fatal:
                 return True
+
+
+async def _close(writer: asyncio.StreamWriter) -> None:
+    """Close the socket, cutting it off if the client will not take the last bytes."""
+    writer.close()
+    try:
+        async with asyncio.timeout(_CLOSE_TIMEOUT_SECONDS):
+            await writer.wait_closed()
+    except OSError:  # includes TimeoutError
+        writer.transport.abort()
 
 
 async def _discard_input(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

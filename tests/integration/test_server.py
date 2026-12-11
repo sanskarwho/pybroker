@@ -13,6 +13,7 @@ from pybroker.config import BrokerConfig
 from pybroker.protocol import (
     Ack,
     Command,
+    Deliver,
     Err,
     Hello,
     Nack,
@@ -354,3 +355,80 @@ async def test_sending_on_a_closed_connection_raises(
 
     with pytest.raises(ConnectionError):
         await handler.connections[0].send(Ok(rid=2))
+
+
+# --- Shutdown -----------------------------------------------------------------
+
+
+async def test_close_ends_idle_and_busy_connections(
+    server: Server, connect: Connect, handler: FakeHandler
+) -> None:
+    idle = await connect()
+    await idle.hello()
+    busy = await connect()
+    await busy.hello()
+    await busy.send(Publish(rid=1, queue="slow", body=None))
+    await wait_until(lambda: bool(handler.commands))
+    port = server.port
+
+    async with asyncio.timeout(TIMEOUT):
+        await server.close()
+
+    assert await idle.receive() is None
+    assert await busy.receive() is None  # no OK for the unfinished publish
+    assert len(handler.gone) == 2
+    with pytest.raises(OSError):
+        async with asyncio.timeout(TIMEOUT):
+            await asyncio.open_connection("127.0.0.1", port)
+
+
+async def test_close_does_not_hang_on_a_client_that_stopped_reading(
+    server: Server, connect: Connect, handler: FakeHandler
+) -> None:
+    client = await connect()
+    await client.hello()
+    await client.send(Ack(rid=1, id="m1"))
+    assert await client.receive() == Ok(rid=1)
+
+    # Push far more than the socket buffers hold, and never read it.
+    big = Deliver(queue="q", id="m1", body="x" * 8_000_000, attempt=1)
+
+    async def push_forever() -> None:
+        while True:
+            await handler.connections[0].send(big)
+
+    pushing = asyncio.create_task(push_forever())
+    await asyncio.sleep(0.2)
+    assert not pushing.done()  # blocked in drain(): the slow reader is felt
+
+    async with asyncio.timeout(TIMEOUT):
+        await server.close()
+        with pytest.raises(ConnectionError):
+            await pushing
+
+
+async def test_close_lets_a_disconnect_in_progress_finish(
+    server: Server, connect: Connect, handler: FakeHandler
+) -> None:
+    entered = asyncio.Event()
+    finished: list[Connection] = []
+
+    async def slow_disconnected(connection: Connection) -> None:
+        entered.set()
+        await handler.release.wait()
+        finished.append(connection)  # e.g. its unacked messages are now requeued
+
+    handler.disconnected = slow_disconnected  # type: ignore[method-assign]
+    client = await connect()
+    await client.hello()
+    client.writer.close()
+    async with asyncio.timeout(TIMEOUT):
+        await entered.wait()
+
+    closing = asyncio.create_task(server.close())
+    await asyncio.sleep(0.05)
+    assert not closing.done()
+    handler.release.set()
+    async with asyncio.timeout(TIMEOUT):
+        await closing
+    assert len(finished) == 1
