@@ -39,7 +39,7 @@ _HEADER_MAX = 2**32 - 1  # the largest length 4 bytes can express
 
 DEFAULT_MAX_FRAME_BYTES = 1024 * 1024  # 1 MiB, the limit on the body length
 
-
+#for when the protocol breaks 
 class ProtocolError(Exception):
     """The peer sent something that breaks the protocol.
 
@@ -71,7 +71,7 @@ class IncompleteFrame(ConnectionError):
     away: half a frame is never treated as a message.
     """
 
-
+#This function reads the actual and hence marks the first 4 bytes with the number of bytes of the note itself.
 def encode_frame(body: bytes) -> bytes:
     """Prefix ``body`` with its length so the receiver knows where it ends."""
     if not body:
@@ -80,7 +80,8 @@ def encode_frame(body: bytes) -> bytes:
         raise ValueError(f"frame body of {len(body)} bytes does not fit a 4-byte length")
     return _HEADER.pack(len(body)) + body
 
-
+#This is used to initially read the specifed number of bytes to be read in the "reader parameter",
+#them once we have the number of bytes to read ,we then read the specified number of bytes from the reader parameter.
 async def read_frame(
     reader: asyncio.StreamReader, max_size: int = DEFAULT_MAX_FRAME_BYTES
 ) -> bytes | None:
