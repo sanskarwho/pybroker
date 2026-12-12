@@ -1,7 +1,7 @@
 # Architecture
 
-Status: **in progress.** The wire protocol and the network server are built; everything else here
-is still a design draft. Update this file as each piece lands, and record any changed decision as
+Status: **in progress.** The wire protocol, the network server and the router are built;
+everything else here is still a design draft. Update this file as each piece lands, and record any changed decision as
 an ADR in `docs/decisions/`.
 
 ## Components
@@ -39,6 +39,35 @@ drop, and treat any command without a reply as unknown.
 Known gaps: there is no limit on the number of connections and no idle timeout, so a client that
 sends half a frame and stalls keeps its connection open. `pybroker serve` does not start the
 server yet, because there is no real handler to give it.
+
+## Router
+
+Built in `src/pybroker/router.py`, not yet wired into the server. It decides which queues a
+message goes to and remembers which queue names exist. It holds no messages.
+
+- `route(routing_key)` is for `PUBLISH`. With direct routing the key is the queue name, so it
+  returns one name, `("emails",)`. It returns a tuple so that topic routing can later fan out to
+  several queues without changing callers.
+- `declare(name)` is for `SUBSCRIBE`, which always reads from exactly one queue.
+- `restore(names)` is for start-up: the write-ahead log replay hands it every queue that still
+  holds messages.
+
+Unknown queues are created on first use, up to `BrokerConfig.max_queues`
+([ADR 0004](decisions/0004-create-queues-on-first-use.md)). Past the cap, a new name raises
+`QueueLimitError`, which the command handler will send as a non-fatal `QUEUE_LIMIT` error.
+
+| Choice | Why | Cost |
+|---|---|---|
+| Create queues on first use | No setup step, no restart to add a queue | A typo creates a stray queue |
+| Cap on the number of queues | A client cannot grow the broker without limit | Queues are not deleted yet, so the cap is permanent once reached |
+| `restore` ignores the cap | Refusing a queue with stored messages would strand them | The count can exceed `max_queues` after a restart |
+| Synchronous, no locks | No `await` between "is it new?" and "add it", so two tasks cannot both pass the cap | Must stay free of I/O; anything slow belongs elsewhere |
+| Names not re-validated | `protocol.py` already checks them; storage checks again before using one as a file name | The router trusts its callers |
+
+**If the broker crashes**, the router's set of names is lost, and that is fine because it is not
+the source of truth. Queues that held messages are rebuilt from the log through `restore`. Empty
+queues disappear and are recreated by the next command that names them. If the crash comes after
+a new name was added but before its message was stored, the producer never saw `OK` and retries.
 
 ## Life of a message
 

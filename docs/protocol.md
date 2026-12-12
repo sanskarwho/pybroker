@@ -103,8 +103,10 @@ Decoding is strict. A message that breaks any of these rules is rejected:
 | `BAD_JSON` | no | The body is not UTF-8, not JSON, not an object, or breaks a JSON rule above. |
 | `UNKNOWN_COMMAND` | no | `cmd` names no known command. |
 | `BAD_FIELD` | no | A field is missing, unknown, of the wrong type, or out of range. |
+| `QUEUE_LIMIT` | no | `PUBLISH` or `SUBSCRIBE` named a new queue, but `max_queues` queues already exist. The command was not carried out ([ADR 0004](decisions/0004-create-queues-on-first-use.md)). |
 
-Later components will add their own codes (for example for an unknown message id on `ACK`).
+`QUEUE_LIMIT` is defined by the router but not sent to clients until the router is wired into the
+server. Later components will add their own codes (for example for an unknown message id on `ACK`).
 
 **Fatal versus non-fatal.** A framing error means the broker can no longer tell where the next
 frame starts, so the only safe move is to send `ERR` with `fatal: true` and close the
