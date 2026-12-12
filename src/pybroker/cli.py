@@ -31,7 +31,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "serve":
-        print("The broker is not implemented yet.")
+        # ADR 0007: without the write-ahead log, an OK for PUBLISH would not mean
+        # the message is safe, so no runnable broker is offered until it exists.
+        print("pybroker serve is disabled until the write-ahead log exists (ADR 0007).")
         return 1
 
     parser.print_help()

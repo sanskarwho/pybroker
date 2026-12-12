@@ -11,6 +11,7 @@ from pybroker.cli import main
 from pybroker.config import BrokerConfig
 
 MODULES = [
+    "broker",
     "cli",
     "client",
     "config",
