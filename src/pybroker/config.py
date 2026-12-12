@@ -30,3 +30,6 @@ class BrokerConfig:
     # Largest frame body the broker will read. Checked before the body is read, so a
     # client cannot make the broker allocate a huge buffer by lying in the header.
     max_frame_bytes: int = 1024 * 1024  # 1 MiB
+    # Queues are created on first use (ADR 0004). This caps how many, so a typo-prone
+    # or hostile client cannot create them without limit. Existing queues always work.
+    max_queues: int = 1000
