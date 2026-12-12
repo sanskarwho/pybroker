@@ -38,7 +38,7 @@ Core
 - [x] Length-prefixed wire protocol
 - [x] Asyncio server handling many clients
 - [x] Router with direct routing
-- [ ] In-memory named queues
+- [x] In-memory named queues
 - [ ] Acks, nacks and redelivery
 - [ ] Python client library
 
