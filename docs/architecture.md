@@ -1,7 +1,7 @@
 # Architecture
 
-Status: **in progress.** The wire protocol, the network server and the router are built;
-everything else here is still a design draft. Update this file as each piece lands, and record any changed decision as
+Status: **in progress.** The wire protocol, the network server, the router and the in-memory
+queues are built; everything else here is still a design draft. Update this file as each piece lands, and record any changed decision as
 an ADR in `docs/decisions/`.
 
 ## Components
@@ -68,6 +68,52 @@ Unknown queues are created on first use, up to `BrokerConfig.max_queues`
 the source of truth. Queues that held messages are rebuilt from the log through `restore`. Empty
 queues disappear and are recreated by the next command that names them. If the crash comes after
 a new name was added but before its message was stored, the producer never saw `OK` and retries.
+
+## Queues
+
+Built in `src/pybroker/queues.py`, not yet wired in. One `MessageQueue` per queue name, holding
+each message in exactly one of two places:
+
+- **ready**: a first-in, first-out line of messages waiting for a consumer.
+- **in flight**: messages handed to a consumer and not yet acked, looked up by id.
+
+| Operation | Moves a message | Used for |
+|---|---|---|
+| `put` | new -> back of ready | `PUBLISH`, and replaying the log at start-up |
+| `take` | front of ready -> in flight, `attempt` + 1 | delivering |
+| `ack` | in flight -> gone | `ACK`, and `NACK` without requeue |
+| `requeue` | in flight -> front of ready | `NACK` with requeue, disconnect, ack timeout |
+
+`ack` and `requeue` refuse an id that is not in flight with `UnknownMessageError`, which the
+handler will send as a non-fatal `UNKNOWN_MESSAGE` error. `put` refuses an id the queue already
+holds, since that can only be a bug. Message ids are random and chosen by the broker
+([ADR 0005](decisions/0005-broker-assigned-message-ids.md)).
+
+| Choice | Why | Cost |
+|---|---|---|
+| `take` returns `None` when empty, never waits | Nothing blocks the event loop; the dispatcher calls again after a `put` | The dispatcher must remember to do so |
+| Requeue to the front | Stays close to the original order | Several requeued messages come out last-requeued first |
+| No knowledge of consumers or time | Tested alone, without a network or clock | The dispatcher tracks who holds what and deadlines |
+| Synchronous, no locks | No `await` inside, so each operation runs whole | Must stay free of I/O |
+
+**If the broker crashes**, everything in the queues is lost; they are not durable by themselves.
+The write-ahead log will be: recovery replays each `ADD` record with `put` and leaves out every
+message that has an `ACK` record. In-flight state is deliberately not saved, so after a restart
+every unacked message is ready again (the "after delivery, before the consumer acks" row of the
+crash table below).
+
+Known gaps:
+
+- **No durability yet.** Today no `OK` is sent, because nothing is wired in. The roadmap wires the
+  dispatcher and client (layer 1) before the write-ahead log (layer 2); from then until the log
+  exists, an `OK` for `PUBLISH` would not mean the message is safe. That must be stated clearly
+  when wiring, or the log built first.
+- **Attempt counts restart after a crash**, because deliveries are not logged. A message that
+  keeps crashing the broker could dodge the dead-letter limit. The retries feature must decide
+  whether to log deliveries.
+- **No limit on queue length.** A producer faster than its consumers grows memory until the
+  broker dies. This belongs to the producer backpressure feature, which will choose between
+  refusing and slowing the producer.
 
 ## Life of a message
 

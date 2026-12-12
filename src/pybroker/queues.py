@@ -1,12 +1,137 @@
 """Queues: the waiting lines inside the broker.
 
 Responsibility:
-    - First-in, first-out storage of messages that are ready for delivery.
+    - First-in, first-out line of messages that are ready for delivery.
     - Track in-flight messages (handed to a consumer, not yet acknowledged).
-    - Put a message back at the front when it is nacked or its ack times out.
-    - Enforce size limits so a queue cannot grow forever.
+    - Put a message back at the front when it is requeued (nack, disconnect, timeout).
+
+Every message is in exactly one place: the ready line, the in-flight table, or
+gone (acked). The queue only moves messages between these places; the dispatcher
+decides when. It knows nothing about connections or time, so it is tested alone.
+
+Not durable: a crash loses everything here. The write-ahead log (not built yet)
+makes messages survive, and recovery rebuilds queues with ``put``. In-flight
+state is deliberately not saved, so after a restart every unacked message is
+ready again, and ``attempt`` starts over.
+
+Size limits are not enforced yet; they come with producer backpressure.
 
 Named ``queues`` (not ``queue``) to avoid confusion with the standard library module.
-
-Status: not implemented.
 """
+
+from __future__ import annotations
+
+import uuid
+from collections import deque
+from dataclasses import dataclass, replace
+
+from pybroker.protocol import JsonValue
+
+
+def new_message_id() -> str:
+    """A broker-wide unique message id (ADR 0005).
+
+    Random, not a counter: a counter kept in memory would restart after a crash
+    and could reuse the id of a message recovered from the log.
+    """
+    return uuid.uuid4().hex
+
+
+@dataclass(frozen=True)
+class Message:
+    """One message. ``attempt`` counts how often it has been handed out.
+
+    ``body`` is shared, not copied: nothing may change it after ``put``.
+    """
+
+    id: str
+    queue: str
+    body: JsonValue
+    attempt: int = 0
+
+
+class UnknownMessageError(Exception):
+    """An id is not in flight on this queue: unknown, already acked, or never delivered.
+
+    The handler will turn this into a non-fatal ERR with ``code``.
+    """
+
+    code = "UNKNOWN_MESSAGE"
+
+    def __init__(self, queue: str, message_id: str) -> None:
+        super().__init__(f"message {message_id!r} is not in flight on queue {queue!r}")
+        self.queue = queue
+        self.message_id = message_id
+
+
+class MessageQueue:
+    """A FIFO line of ready messages plus a table of in-flight ones.
+
+    Synchronous on purpose: with no ``await`` inside, each operation runs whole
+    under asyncio, so no locks are needed.
+    """
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self._ready: deque[Message] = deque()
+        self._ready_ids: set[str] = set()
+        self._in_flight: dict[str, Message] = {}
+
+    @property
+    def ready_count(self) -> int:
+        return len(self._ready)
+
+    @property
+    def in_flight_count(self) -> int:
+        return len(self._in_flight)
+
+    def __len__(self) -> int:
+        """Messages not yet acked: ready plus in flight."""
+        return len(self._ready) + len(self._in_flight)
+
+    def put(self, message: Message) -> None:
+        """Add ``message`` to the back of the line.
+
+        Raises ValueError if it belongs to another queue or its id is already
+        here; either is a bug (for example a log record replayed twice).
+        """
+        if message.queue != self.name:
+            raise ValueError(f"message for queue {message.queue!r} put on {self.name!r}")
+        if message.id in self._ready_ids or message.id in self._in_flight:
+            raise ValueError(f"message {message.id!r} is already on queue {self.name!r}")
+        self._ready.append(message)
+        self._ready_ids.add(message.id)
+
+    def take(self) -> Message | None:
+        """Hand out the front message and mark it in flight, or return None if empty.
+
+        Does not wait: the dispatcher calls again when a message is put.
+        """
+        if not self._ready:
+            return None
+        message = self._ready.popleft()
+        self._ready_ids.discard(message.id)
+        delivered = replace(message, attempt=message.attempt + 1)
+        self._in_flight[delivered.id] = delivered
+        return delivered
+
+    def ack(self, message_id: str) -> Message:
+        """Forget an in-flight message for good and return it."""
+        return self._pop_in_flight(message_id)
+
+    def requeue(self, message_id: str) -> Message:
+        """Move an in-flight message back to the front of the line and return it.
+
+        Front, not back, to stay close to the original order. If several are
+        requeued, the last one requeued is taken first.
+        """
+        message = self._pop_in_flight(message_id)
+        self._ready.appendleft(message)
+        self._ready_ids.add(message.id)
+        return message
+
+    def _pop_in_flight(self, message_id: str) -> Message:
+        try:
+            return self._in_flight.pop(message_id)
+        except KeyError:
+            raise UnknownMessageError(self.name, message_id) from None

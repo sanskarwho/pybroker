@@ -57,6 +57,9 @@ between. The broker does not require rids to be unique; that is the client's bus
   but not yet used. It exists so the broker can later drop duplicates caused by producer retries
   (see the crash table in `architecture.md`) without a protocol change.
 - The `OK` for `PUBLISH` is the promise that the message is safely stored.
+- The `id` in the `OK` for `PUBLISH` is chosen by the broker, not the producer, and is unique
+  across all queues. `DELIVER`, `ACK` and `NACK` use it
+  ([ADR 0005](decisions/0005-broker-assigned-message-ids.md)).
 
 Example:
 
@@ -104,9 +107,10 @@ Decoding is strict. A message that breaks any of these rules is rejected:
 | `UNKNOWN_COMMAND` | no | `cmd` names no known command. |
 | `BAD_FIELD` | no | A field is missing, unknown, of the wrong type, or out of range. |
 | `QUEUE_LIMIT` | no | `PUBLISH` or `SUBSCRIBE` named a new queue, but `max_queues` queues already exist. The command was not carried out ([ADR 0004](decisions/0004-create-queues-on-first-use.md)). |
+| `UNKNOWN_MESSAGE` | no | `ACK` or `NACK` named a message that is not in flight: unknown, already acked, or never delivered. |
 
-`QUEUE_LIMIT` is defined by the router but not sent to clients until the router is wired into the
-server. Later components will add their own codes (for example for an unknown message id on `ACK`).
+`QUEUE_LIMIT` (router) and `UNKNOWN_MESSAGE` (queues) are defined but not sent to clients until
+those components are wired into the server. Later components will add their own codes.
 
 **Fatal versus non-fatal.** A framing error means the broker can no longer tell where the next
 frame starts, so the only safe move is to send `ERR` with `fatal: true` and close the
