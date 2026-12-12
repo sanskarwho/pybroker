@@ -51,15 +51,18 @@ class Message:
 
 
 class UnknownMessageError(Exception):
-    """An id is not in flight on this queue: unknown, already acked, or never delivered.
+    """An id is not in flight: unknown, already acked, or never delivered.
 
-    The handler will turn this into a non-fatal ERR with ``code``.
+    ``queue`` is None when the message's queue is unknown or must not be revealed
+    (the dispatcher refuses an ack from a connection that does not hold the
+    message). The handler turns this into a non-fatal ERR with ``code``.
     """
 
     code = "UNKNOWN_MESSAGE"
 
-    def __init__(self, queue: str, message_id: str) -> None:
-        super().__init__(f"message {message_id!r} is not in flight on queue {queue!r}")
+    def __init__(self, queue: str | None, message_id: str) -> None:
+        where = "" if queue is None else f" on queue {queue!r}"
+        super().__init__(f"message {message_id!r} is not in flight{where}")
         self.queue = queue
         self.message_id = message_id
 

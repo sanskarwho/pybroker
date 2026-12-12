@@ -85,6 +85,14 @@ class Connection:
             self._writer.write(encode_frame(encode_reply(reply)))
             await self._writer.drain()
 
+    def close(self) -> None:
+        """End the connection from the broker's side.
+
+        The read loop then sees the stream end, and the handler's
+        ``disconnected`` runs exactly as for a client that went away.
+        """
+        self._writer.close()
+
 
 class Server:
     """Accepts clients and runs one read-handle-reply loop for each."""
