@@ -1,9 +1,9 @@
 # Wire protocol, version 1
 
-Status: **v1.** Framing, encoding and validation are implemented in `src/pybroker/protocol.py`.
-The server behaviour described here (requiring `HELLO` first, closing the connection after a
-fatal error) arrives with the network server. Change this protocol only through an ADR; the
-decisions behind it are in [ADR 0002](decisions/0002-wire-protocol-v1.md).
+Status: **v1.** Framing, encoding and validation are implemented in `src/pybroker/protocol.py`,
+and the connection rules (handshake, errors, disconnects) in `src/pybroker/server.py`. Change
+this protocol only through an ADR; the decisions behind it are in
+[ADR 0002](decisions/0002-wire-protocol-v1.md) and [ADR 0003](decisions/0003-hello-required.md).
 
 ## Framing
 
@@ -47,7 +47,10 @@ between. The broker does not require rids to be unique; that is the client's bus
 | `NACK` | `rid`, `id`, `requeue` (`true` or `false`) | `OK` |
 
 - `HELLO` must be the first command on a connection. It is how a future version 2 broker and a
-  version 1 client find out they cannot talk, instead of misreading each other.
+  version 1 client find out they cannot talk, instead of misreading each other. Any other command
+  sent first gets a fatal `HELLO_REQUIRED`. Repeating `HELLO` is harmless and gets `OK` again.
+- The broker handles one command per connection at a time, so replies come back in the order the
+  commands were sent.
 - `body` can be any JSON value: object, array, string, number, boolean or `null`. Raw bytes are
   not supported in v1; a client can base64-encode them into a string.
 - `id` on `PUBLISH` is an optional producer-chosen message id. It is validated and passed through
@@ -96,6 +99,7 @@ Decoding is strict. A message that breaks any of these rules is rejected:
 | `BAD_FRAME` | yes | The frame length is 0. |
 | `FRAME_TOO_LARGE` | yes | The frame length is over `max_frame_bytes`. |
 | `UNSUPPORTED_VERSION` | yes | `HELLO` asked for a version the broker does not speak. |
+| `HELLO_REQUIRED` | yes | A command other than `HELLO` came first. It was not carried out. |
 | `BAD_JSON` | no | The body is not UTF-8, not JSON, not an object, or breaks a JSON rule above. |
 | `UNKNOWN_COMMAND` | no | `cmd` names no known command. |
 | `BAD_FIELD` | no | A field is missing, unknown, of the wrong type, or out of range. |
@@ -104,7 +108,9 @@ Later components will add their own codes (for example for an unknown message id
 
 **Fatal versus non-fatal.** A framing error means the broker can no longer tell where the next
 frame starts, so the only safe move is to send `ERR` with `fatal: true` and close the
-connection. A content error means one frame was bad but the frame boundaries are intact, so the
+connection. After a fatal `ERR` the broker stops sending, discards incoming bytes for up to a
+second, and then closes, because closing with unread input would reset the connection and could
+destroy the `ERR` on its way. A content error means one frame was bad but the frame boundaries are intact, so the
 broker replies `ERR` and the connection carries on. An unsupported version is fatal because
 nothing else on the connection could be understood.
 
@@ -118,6 +124,10 @@ could not (for example, the body was not JSON).
   that can create a duplicate, which is allowed under at-least-once delivery
   ([ADR 0001](decisions/0001-at-least-once-delivery.md)); producer `id`s will later let the
   broker drop it.
+- If something goes wrong inside the broker while it handles a command, it logs the error and
+  closes the connection **without a reply**. The command may have partly happened, so the outcome
+  is unknown, exactly as in the case above. A broker shutting down does the same to commands it
+  has not finished.
 - A half-received frame from a client that died is discarded, so a half-sent `PUBLISH` is never
   stored.
 - Request ids are what make this workable: after a disconnect, the client knows exactly which
