@@ -39,7 +39,8 @@ _HEADER_MAX = 2**32 - 1  # the largest length 4 bytes can express
 
 DEFAULT_MAX_FRAME_BYTES = 1024 * 1024  # 1 MiB, the limit on the body length
 
-#for when the protocol breaks 
+
+# for when the protocol breaks
 class ProtocolError(Exception):
     """The peer sent something that breaks the protocol.
 
@@ -71,7 +72,9 @@ class IncompleteFrame(ConnectionError):
     away: half a frame is never treated as a message.
     """
 
-#This function reads the actual and hence marks the first 4 bytes with the number of bytes of the note itself.
+
+# This function reads the actual and hence marks the first 4 bytes with the number of bytes of
+# the note itself.
 def encode_frame(body: bytes) -> bytes:
     """Prefix ``body`` with its length so the receiver knows where it ends."""
     if not body:
@@ -80,7 +83,12 @@ def encode_frame(body: bytes) -> bytes:
         raise ValueError(f"frame body of {len(body)} bytes does not fit a 4-byte length")
     return _HEADER.pack(len(body)) + body
 
-"read_frame reads one message from a client's connection. It first reads the 4-byte header from the reader, which tells it how many bytes the message body has. It checks that this length isn't zero or over the size limit, then reads exactly that many bytes from the reader and returns them as the body. If the client disconnects cleanly between messages, it returns None, and if the connection breaks halfway through a message, it raises IncompleteFrame."
+
+# read_frame reads one message from a client's connection. It first reads the 4-byte header from
+# the reader, which tells it how many bytes the message body has. It checks that this length isn't
+# zero or over the size limit, then reads exactly that many bytes from the reader and returns them
+# as the body. If the client disconnects cleanly between messages, it returns None, and if the
+# connection breaks halfway through a message, it raises IncompleteFrame.
 async def read_frame(
     reader: asyncio.StreamReader, max_size: int = DEFAULT_MAX_FRAME_BYTES
 ) -> bytes | None:
@@ -194,7 +202,8 @@ class Nack:
 
 Command: TypeAlias = Hello | Publish | Subscribe | Ack | Nack
 
-#These are by the broker
+
+# These are by the broker
 @dataclass(frozen=True)
 class Ok:
     """The command ``rid`` succeeded. ``id`` is set for PUBLISH, ``version`` for HELLO."""
