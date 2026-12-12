@@ -4,31 +4,26 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from dataclasses import replace
 
 import pytest
+from helpers import TIMEOUT, Client, Connect, wait_until
 
 from pybroker.config import BrokerConfig
 from pybroker.protocol import (
     Ack,
-    Command,
     Deliver,
     Err,
     Hello,
     Nack,
     Ok,
     Publish,
-    Reply,
     Subscribe,
-    decode_reply,
     encode_command,
     encode_frame,
-    read_frame,
 )
 from pybroker.server import Connection, HandledCommand, Server
-
-TIMEOUT = 5.0  # no test should ever wait this long; it turns a hang into a failure
 
 
 class FakeHandler:
@@ -56,39 +51,6 @@ class FakeHandler:
 
     async def disconnected(self, connection: Connection) -> None:
         self.gone.append(connection)
-
-
-class Client:
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        self.reader = reader
-        self.writer = writer
-
-    async def send(self, command: Command) -> None:
-        self.writer.write(encode_frame(encode_command(command)))
-        await self.writer.drain()
-
-    async def send_raw(self, data: bytes) -> None:
-        self.writer.write(data)
-        await self.writer.drain()
-
-    async def receive(self) -> Reply | None:
-        """The next reply, or None if the server closed the connection."""
-        async with asyncio.timeout(TIMEOUT):
-            body = await read_frame(self.reader)
-        return None if body is None else decode_reply(body)
-
-    async def hello(self) -> None:
-        await self.send(Hello(rid=0))
-        assert await self.receive() == Ok(rid=0, version=1)
-
-
-Connect = Callable[[], Awaitable[Client]]
-
-
-async def wait_until(condition: Callable[[], bool]) -> None:
-    async with asyncio.timeout(TIMEOUT):
-        while not condition():
-            await asyncio.sleep(0.01)
 
 
 @pytest.fixture
@@ -355,6 +317,19 @@ async def test_sending_on_a_closed_connection_raises(
 
     with pytest.raises(ConnectionError):
         await handler.connections[0].send(Ok(rid=2))
+
+
+async def test_closing_a_connection_from_the_broker_reports_it_as_gone(
+    connect: Connect, handler: FakeHandler
+) -> None:
+    client = await connect()
+    await client.hello()
+    await client.send(Ack(rid=1, id="m1"))
+    assert await client.receive() == Ok(rid=1)
+
+    handler.connections[0].close()
+    await wait_until(lambda: handler.gone == handler.connections[:1])
+    assert await client.receive() is None  # the client sees the stream end
 
 
 # --- Shutdown -----------------------------------------------------------------
