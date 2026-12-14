@@ -39,7 +39,7 @@ Core
 - [x] Asyncio server handling many clients
 - [x] Router with direct routing
 - [x] In-memory named queues
-- [ ] Acks, nacks and redelivery
+- [x] Acks, nacks and redelivery
 - [ ] Python client library
 
 Reliability
