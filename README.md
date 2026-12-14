@@ -40,7 +40,7 @@ Core
 - [x] Router with direct routing
 - [x] In-memory named queues
 - [x] Acks, nacks and redelivery
-- [ ] Python client library
+- [x] Python client library
 
 Reliability
 - [ ] Write-ahead log with checksums and crash recovery
