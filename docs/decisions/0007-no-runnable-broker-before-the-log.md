@@ -1,6 +1,6 @@
 # 0007. No runnable broker before the write-ahead log
 
-- Status: Accepted
+- Status: Superseded by [ADR 0009](0009-write-ahead-log.md)
 - Date: 2026-12-12
 
 ## Context

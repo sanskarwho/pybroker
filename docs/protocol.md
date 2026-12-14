@@ -56,9 +56,12 @@ between. The broker does not require rids to be unique; that is the client's bus
 - `id` on `PUBLISH` is an optional producer-chosen message id. It is validated and passed through
   but not yet used. It exists so the broker can later drop duplicates caused by producer retries
   (see the crash table in `architecture.md`) without a protocol change.
-- The `OK` for `PUBLISH` is the promise that the message is safely stored. Until the write-ahead
-  log exists the broker cannot keep that promise, so `pybroker serve` is disabled
-  ([ADR 0007](decisions/0007-no-runnable-broker-before-the-log.md)).
+- The `OK` for `PUBLISH` is the promise that the message is safely stored: its record is in the
+  write-ahead log, fsynced under the default `--fsync always`. The `OK` for `ACK` (and for
+  `NACK` without requeue) means the same for the ack: the message will not be delivered again,
+  even after a crash. `--fsync batch` and `never` weaken both to "written to the operating
+  system", which survives a crash of the broker but not a power cut
+  ([ADR 0009](decisions/0009-write-ahead-log.md)).
 - The `id` in the `OK` for `PUBLISH` is chosen by the broker, not the producer, and is unique
   across all queues. `DELIVER`, `ACK` and `NACK` use it
   ([ADR 0005](decisions/0005-broker-assigned-message-ids.md)).
@@ -102,8 +105,8 @@ Decoding is strict. A message that breaks any of these rules is rejected:
   (In Python `True` counts as an int, so this needs an explicit check.)
 - Booleans must be `true` or `false`, not `0` or `1`.
 - Queue names and message ids are 1 to 255 characters from `A-Z a-z 0-9 . _ -`, and cannot be
-  made only of dots. Queue names may become file names in the write-ahead log, so `..` and `/`
-  must never get through.
+  made only of dots. Queue names may one day become file names, so `..` and `/` must never get
+  through.
 
 ## Errors
 
@@ -141,8 +144,9 @@ could not (for example, the body was not JSON).
   that can create a duplicate, which is allowed under at-least-once delivery
   ([ADR 0001](decisions/0001-at-least-once-delivery.md)); producer `id`s will later let the
   broker drop it.
-- If something goes wrong inside the broker while it handles a command, it logs the error and
-  closes the connection **without a reply**. The command may have partly happened, so the outcome
+- If something goes wrong inside the broker while it handles a command (a bug, or the disk
+  failing under the write-ahead log), it logs the error and closes the connection **without a
+  reply**. The command may have partly happened, so the outcome
   is unknown, exactly as in the case above. A broker shutting down does the same to commands it
   has not finished.
 - A half-received frame from a client that died is discarded, so a half-sent `PUBLISH` is never
