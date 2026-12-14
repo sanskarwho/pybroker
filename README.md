@@ -55,19 +55,27 @@ Extras
 
 ## Quickstart
 
-Target usage, **not implemented yet**:
+The client library ([details](docs/architecture.md#client-library)):
 
 ```python
-producer = await Producer.connect("127.0.0.1", 5555)
-await producer.publish("emails", {"to": "asha"})
+from pybroker.client import Client
 
-consumer = await Consumer.connect("127.0.0.1", 5555)
-async for message in consumer.subscribe("emails"):
-    send_email(message.body)
-    await message.ack()
+client = await Client.connect("127.0.0.1", 5555)
+async with client:
+    await client.publish("emails", {"to": "asha"})
+
+    subscription = await client.subscribe("emails", prefetch=10)
+    async for message in subscription:
+        send_email(message.body)  # must be safe to do twice
+        await message.ack()
 ```
 
-Start the broker with `pybroker serve --port 5555`.
+> **Consumers must be idempotent.** Delivery is at-least-once: after a crash, a disconnect or a
+> lost ack, the same message is delivered again, and handling it twice must do no harm.
+
+`pybroker serve` is disabled until the write-ahead log exists, because until then an `OK` for a
+publish does not survive a crash ([ADR 0007](docs/decisions/0007-no-runnable-broker-before-the-log.md)).
+The tests run the broker in-process.
 
 ## Project layout
 

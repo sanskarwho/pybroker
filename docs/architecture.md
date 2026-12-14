@@ -1,8 +1,8 @@
 # Architecture
 
 Status: **in progress.** The wire protocol, the network server, the router, the in-memory
-queues and the dispatcher are built and wired together; storage and the client library are still
-a design draft. Update this file as each piece lands, and record any changed decision as an ADR
+queues and the dispatcher are built and wired together, and the client library talks to them;
+storage is still a design draft. Update this file as each piece lands, and record any changed decision as an ADR
 in `docs/decisions/`.
 
 ## Components
@@ -16,6 +16,7 @@ in `docs/decisions/`.
 | Queues | Hold waiting and in-flight messages | router, storage, dispatcher |
 | Storage | Write-ahead log, recovery, compaction | queues |
 | Dispatcher | Delivers, tracks acks (later: retries, dead letters) | queues, server |
+| Client library | What applications import: publish, subscribe, ack | the broker, over the network |
 
 ## Network server
 
@@ -210,6 +211,108 @@ Known gaps:
 - **No order across consumers.** Each consumer sees its messages in queue order; with several
   consumers, or after a requeue, there is no overall order.
 - **No `UNSUBSCRIBE`.** A subscription ends only when its connection does.
+
+## Client library
+
+Built in `src/pybroker/client.py`. One `Client` is one connection, used for publishing,
+consuming or both; it is safe to share between tasks.
+
+```python
+client = await Client.connect("127.0.0.1", 5555)
+async with client:
+    message_id = await client.publish("emails", {"to": "asha"})
+    subscription = await client.subscribe("emails", prefetch=10)
+    async for message in subscription:
+        send_email(message.body)  # must be safe to do twice
+        await message.ack()
+```
+
+**Consumers must be idempotent.** Delivery is at-least-once, so the same message can arrive
+again after a crash, a disconnect or a lost ack, and doing its work twice must have the same
+effect as doing it once (for example, record the message id with the result and skip ids already
+done). `attempt > 1` means it was delivered before, but `attempt == 1` does not prove it was not,
+because attempt counts restart with the broker.
+
+How it works:
+
+- `connect` sends `HELLO` and waits for its `OK`. Any `ERR`, such as `UNSUPPORTED_VERSION`,
+  closes the socket and raises `BrokerError`.
+- **One reader task** is the only code that reads the socket. Each command puts a future in a
+  pending table under its `rid`, just before it is written, and the reader resolves it when the
+  reply comes. `DELIVER` frames go to the subscription for their queue. An `ERR` with
+  `rid: null` answers the oldest pending command, because replies come in the order commands
+  were sent.
+- **Prefetch is the client's buffer size.** Each subscription buffers `DELIVER`s until the
+  application takes them. A buffered message is already unacked, and the broker never sends more
+  than `prefetch` unacked, so the buffer needs no limit of its own. The reader must never wait
+  for the application: if it did, the `OK` for the application's own `ack` would sit unread
+  behind a `DELIVER` and both would wait forever.
+- `ack()` and `nack()` go out on the connection that received the message (ADR 0006). A second
+  settle of the same message is refused locally with `RuntimeError`.
+
+What each outcome means to the caller ([ADR 0008](decisions/0008-client-errors-timeouts-and-no-auto-reconnect.md)):
+
+| Outcome | Meaning | What the application does |
+|---|---|---|
+| Returns | The broker confirmed | Carry on |
+| `BrokerError`, not fatal (`QUEUE_LIMIT`, `BAD_FIELD`) | Refused; nothing happened | Fix the input; the connection still works |
+| `BrokerError`, fatal | The broker is closing the connection | Connect again, or give up (a version mismatch will not fix itself) |
+| `ConnectionLostError` (exactly) | Never sent | Retry on a new connection; no duplicate possible |
+| `OutcomeUnknownError` | Sent, no reply | A retried `PUBLISH` may duplicate; consumers cope |
+| `CommandTimeoutError` | No reply in time; the client closed the connection | As above |
+| `ack()` returns `False` | `UNKNOWN_MESSAGE`: the broker no longer held it for us | Nothing; it has been or will be delivered again |
+
+When the connection ends, every pending command fails, every subscription ends, and messages
+still buffered are dropped rather than handed out: they can no longer be acked, and the broker
+delivers them again. `close()` is the clean version: it refuses new commands, waits (up to the
+command timeout) for replies to commands already sent, then closes; subscriptions then end
+normally instead of raising.
+
+There is **no automatic reconnect** (ADR 0008). An application that wants one writes the loop,
+which makes its choices visible:
+
+```python
+while True:
+    try:
+        async with await Client.connect(host, port) as client:
+            async for message in await client.subscribe("emails"):
+                handle(message.body)  # idempotent
+                await message.ack()
+    except (ConnectionLostError, OSError):
+        await asyncio.sleep(1)  # the broker redelivers what we held
+```
+
+| Choice | Why | Cost |
+|---|---|---|
+| One `Client` for producing and consuming | The protocol has no roles, and a worker often does both | None worth noting |
+| Async only | The broker and its tests are asyncio | Scripts need `asyncio.run`; a sync wrapper can come later |
+| Async iterator, no callbacks | No hidden concurrency, error or auto-ack policy | A callback helper can be built on top |
+| A timeout closes the connection | Replies are in order; everything behind a stuck command is stuck | One slow command ends the subscriptions |
+| Frame size checked before sending | The broker's `FRAME_TOO_LARGE` is fatal | Must match the broker's `max_frame_bytes` |
+| Queue names validated only by the broker | One source of truth for the rule | A bad name costs a round trip |
+
+**If the broker crashes**, or the client's process does, the client loses nothing that matters:
+its pending table and buffers only describe one connection, and the broker is the source of
+truth.
+
+| Crash happens... | The application sees | What happens |
+|---|---|---|
+| Broker, during `connect` | `connect` raises | Nothing happened |
+| Broker, `PUBLISH` sent, no `OK` | `OutcomeUnknownError` | It may be stored; publishing again may duplicate it |
+| Broker, after the `OK` for `PUBLISH` | The id | Lost today (ADR 0007); replayed once the log exists |
+| Broker, consumer holding messages | Iteration raises; `ack` raises | Buffered ones are dropped. With the log, all of them are redelivered after a restart, including work already done |
+| Broker, `ACK` sent, no `OK` | `OutcomeUnknownError` | Acked or redelivered; idempotency covers both |
+| Client process, after `PUBLISH` was written | Nothing (dead) | It may be stored; a restarted application may publish it again |
+| Client process, holding unacked messages | Nothing (dead) | The OS closes the socket; the broker requeues them for other consumers with `attempt` + 1 |
+| Client machine or network dies | Nothing | No FIN reaches the broker, so it keeps the messages until TCP gives up |
+
+Known gaps:
+
+- **A vanished client machine holds its messages for a long time** (the last row above). Ack
+  timeouts on the broker fix this.
+- **No producer de-duplication.** A retried `PUBLISH` can store a message twice. The producer
+  `id` on `PUBLISH` is reserved for this and not exposed by the client until the broker uses it.
+- **No sync wrapper, no TLS, no automatic reconnect.**
 
 ## Life of a message
 
