@@ -30,15 +30,21 @@ after a bad record means real records follow it: the damage is not at the end.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import os
 import struct
+import time
 import zlib
+from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
 from typing import TypeAlias
 
+from pybroker.config import FsyncPolicy
 from pybroker.protocol import JsonValue
 
 logger = logging.getLogger(__name__)
@@ -226,3 +232,261 @@ def parse_segment(data: bytes, *, name: str, last: bool) -> SegmentContents:
 def read_segment(path: Path, *, last: bool) -> SegmentContents:
     """``parse_segment`` on a file. Reads it whole: segments are tens of MiB at most."""
     return parse_segment(path.read_bytes(), name=path.name, last=last)
+
+
+# --- writing ----------------------------------------------------------------------
+
+SEGMENT_SUFFIX = ".seg"
+_O_BINARY: int = getattr(os, "O_BINARY", 0)  # Windows only: no newline translation
+
+
+def segment_name(number: int) -> str:
+    """Zero-padded so that sorting names sorts segments."""
+    return f"{number:020d}{SEGMENT_SUFFIX}"
+
+
+class StorageError(Exception):
+    """The log cannot write any more, so no promise it makes can be kept.
+
+    Raised by every waiting and every later command. The broker stops: after a
+    failed fsync the operating system may have dropped the unwritten data, so
+    trying again and "succeeding" could hide a loss (ADR 0009).
+    """
+
+
+class WriteAheadLog:
+    """Appends records to segment files; one writer task does the file work.
+
+    How a record becomes durable:
+
+    1. ``append`` (on the event loop, never blocks) encodes the record, adds it
+       to an in-memory batch and returns its sequence number.
+    2. The writer task hands the whole batch to a worker thread, which writes it
+       to the active segment, fsyncs if the policy says so, and starts a new
+       segment if this one is full. One thread call at a time, so the files
+       need no locks, and the event loop never waits on the disk.
+    3. ``wait(seq)`` returns once record ``seq`` is as safe as the policy
+       promises: fsynced ("always") or handed to the OS ("batch", "never").
+
+    Under "batch" a write never waits for its own fsync, but one thread does all
+    file work, so a write can queue behind an fsync that is already running.
+
+    Group commit comes for free: records appended while a batch is being
+    written and fsynced wait for the next round, and all of them share its
+    single fsync.
+    """
+
+    def __init__(
+        self,
+        directory: Path,
+        *,
+        first_segment: int,
+        policy: FsyncPolicy,
+        fsync_interval: float,
+        segment_bytes: int,
+        fsync: Callable[[int], None] = os.fsync,
+    ) -> None:
+        self._dir = directory
+        self._policy = policy
+        self._fsync_interval = fsync_interval
+        self._segment_bytes = segment_bytes
+        self._fsync = fsync
+        # Event-loop state. Sequence numbers count records from 1.
+        self._pending: list[bytes] = []
+        self._appended = 0  # last record appended
+        self._written = 0  # last record handed to the OS
+        self._synced = 0  # last record fsynced
+        self._waiters: deque[tuple[int, asyncio.Future[None]]] = deque()
+        self._wake = asyncio.Event()
+        self._closing = False
+        self._error: StorageError | None = None
+        self._task: asyncio.Task[None] | None = None
+        self.broken = asyncio.Event()  # set when the log fails; the broker then stops
+        # Worker-thread state: touched only inside one to_thread call at a time.
+        self._segment = first_segment
+        self._fd = -1
+        self._last_sync = 0.0
+
+    @property
+    def segment(self) -> int:
+        """The number of the active segment."""
+        return self._segment
+
+    async def start(self) -> None:
+        """Create the first segment and start the writer task."""
+        await asyncio.to_thread(self._open_segment)
+        self._last_sync = time.monotonic()
+        self._task = asyncio.create_task(self._run())
+
+    def append(self, record: Record) -> int:
+        """Queue ``record`` for writing and return its sequence number. Never blocks."""
+        if self._error is not None:
+            raise StorageError(str(self._error))
+        if self._closing:
+            raise StorageError("the write-ahead log is closed")
+        self._pending.append(encode_record(record))
+        self._appended += 1
+        self._wake.set()
+        return self._appended
+
+    async def wait(self, seq: int) -> None:
+        """Return once record ``seq`` is durable as the policy defines it."""
+        if self._durable() >= seq:
+            return
+        if self._error is not None:
+            raise StorageError(str(self._error))
+        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._waiters.append((seq, future))
+        await future
+
+    async def write(self, record: Record) -> None:
+        """Append ``record`` and wait until it is durable. Used for ADD and ACK."""
+        await self.wait(self.append(record))
+
+    def delivered(self, message_id: str) -> None:
+        """Record a delivery, best effort: nobody waits for it, and it never raises.
+
+        Called from the dispatcher's synchronous pump. Losing one in a crash
+        only makes an attempt count one too low (ADR 0009).
+        """
+        if self._error is None and not self._closing:
+            self.append(DeliveredRecord(message_id))
+
+    async def close(self) -> None:
+        """Write and fsync everything appended so far, then close the file."""
+        self._closing = True
+        self._wake.set()
+        if self._task is not None:
+            await asyncio.wait([self._task])
+
+    # --- the writer task -----------------------------------------------------------
+
+    def _durable(self) -> int:
+        return self._synced if self._policy == "always" else self._written
+
+    async def _run(self) -> None:
+        try:
+            while True:
+                if not self._pending:
+                    if self._closing:
+                        break
+                    await self._idle()
+                    continue
+                batch, upto = self._pending, self._appended
+                self._pending = []
+                synced = await asyncio.to_thread(self._write_batch, batch)
+                self._written = upto
+                if synced:
+                    self._synced = upto
+                self._release()
+                if self._policy == "batch" and self._synced < upto and self._sync_due():
+                    # A separate step, after the waiters are released: under
+                    # "batch" a write never waits for its own fsync.
+                    await asyncio.to_thread(self._sync)
+                    self._synced = upto
+            await asyncio.to_thread(self._close_file)
+            self._synced = self._written
+            self._release()
+        except Exception as exc:  # OSError, or a bug: either way nothing can be promised
+            self._fail(exc)
+
+    async def _idle(self) -> None:
+        """Wait for records. Under "batch", fsync once the interval is up."""
+        timeout = None
+        if self._policy == "batch" and self._synced < self._written:
+            timeout = max(0.0, self._last_sync + self._fsync_interval - time.monotonic())
+        try:
+            async with asyncio.timeout(timeout):
+                await self._wake.wait()
+        except TimeoutError:
+            await asyncio.to_thread(self._sync)
+            self._synced = self._written
+        self._wake.clear()
+
+    def _sync_due(self) -> bool:
+        return time.monotonic() - self._last_sync >= self._fsync_interval
+
+    def _release(self) -> None:
+        durable = self._durable()
+        while self._waiters and self._waiters[0][0] <= durable:
+            _, future = self._waiters.popleft()
+            if not future.done():  # done: the waiting command was cancelled
+                future.set_result(None)
+
+    def _fail(self, exc: Exception) -> None:
+        logger.critical("write-ahead log failed, the broker must stop: %s", exc)
+        self._error = StorageError(f"write-ahead log failed: {exc}")
+        while self._waiters:
+            _, future = self._waiters.popleft()
+            if not future.done():
+                future.set_exception(StorageError(str(self._error)))
+        self._pending.clear()
+        self.broken.set()
+        try:
+            self._close_fd()
+        except OSError:
+            pass
+
+    # --- file work, run in a worker thread --------------------------------------------
+
+    def _write_batch(self, batch: list[bytes]) -> bool:
+        """Write one batch. Returns True if it is fsynced too."""
+        _write_all(self._fd, b"".join(batch))
+        synced = False
+        if self._policy == "always":
+            self._sync()
+            synced = True
+        if os.fstat(self._fd).st_size >= self._segment_bytes:
+            # Seal this segment: fsynced before the next one exists, so a sealed
+            # segment can never have a torn tail.
+            if not synced:
+                self._sync()
+                synced = True
+            self._close_fd()
+            self._segment += 1
+            self._open_segment()
+        return synced
+
+    def _sync(self) -> None:
+        self._fsync(self._fd)
+        self._last_sync = time.monotonic()
+
+    def _open_segment(self) -> None:
+        path = self._dir / segment_name(self._segment)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND | _O_BINARY
+        self._fd = os.open(path, flags, 0o644)
+        _write_all(self._fd, SEGMENT_HEADER)
+        self._fsync(self._fd)
+        fsync_directory(self._dir)  # so the new file's name survives a power loss
+        logger.debug("started log segment %s", path.name)
+
+    def _close_file(self) -> None:
+        if self._fd >= 0:
+            self._sync()
+            self._close_fd()
+
+    def _close_fd(self) -> None:
+        if self._fd >= 0:
+            fd, self._fd = self._fd, -1
+            os.close(fd)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view) :]
+
+
+def fsync_directory(path: Path) -> None:
+    """Make creating, renaming or deleting a file in ``path`` durable.
+
+    POSIX needs an fsync of the directory for that. Windows cannot open a
+    directory as a file at all; NTFS journals the change itself.
+    """
+    if os.name == "nt":
+        return
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
