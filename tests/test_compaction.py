@@ -279,3 +279,34 @@ async def test_a_failed_compaction_is_retried_later(
     assert failures and "compaction failed" in caplog.text
     assert not list(tmp_path.glob("*.tmp"))
     assert recover(tmp_path).messages == [message(i) for i in range(n)]
+
+
+async def test_segments_sealed_during_a_compaction_are_compacted_after_it(
+    tmp_path: Path,
+) -> None:
+    log = await make_log(tmp_path)
+    held, release = threading.Event(), threading.Event()
+
+    def hold_first(reached: str) -> None:
+        if reached == "compact.before_commit" and not held.is_set():
+            held.set()
+            release.wait(TIMEOUT)
+
+    compactor = Compactor(log, min_files=2, step=hold_first)
+    n = 0
+    async with asyncio.timeout(TIMEOUT):
+        while not held.is_set():
+            await log.write(add(n))
+            n += 1
+            await asyncio.sleep(0)
+        sealed = len(log.sealed)
+        while len(log.sealed) < sealed + 2:  # seal more while the first one is stuck
+            await log.write(add(n))
+            n += 1
+        release.set()
+        # No more writes, so no more seals: the follow-up must start by itself.
+        while compactor.compactions < 2:
+            await asyncio.sleep(0.01)
+    await compactor.close()
+    await log.close()
+    assert len(log.sealed) == 1

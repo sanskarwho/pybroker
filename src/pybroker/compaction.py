@@ -159,10 +159,14 @@ class Compactor:
             output = await asyncio.to_thread(compact, files, step=self._step)
         except Exception:
             logger.exception("log compaction failed; the old files are kept")
+            self._task = None
             return
         self._log.replace_sealed(files, output)
         self.compactions += 1
-        self.maybe_start()  # more may have been sealed meanwhile
+        # More may have been sealed meanwhile, and their seals found this task
+        # still running. Clear it first, or maybe_start would see it and do nothing.
+        self._task = None
+        self.maybe_start()
 
     async def close(self) -> None:
         """Let a running compaction finish (a thread cannot be interrupted)."""
