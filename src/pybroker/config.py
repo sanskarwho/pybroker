@@ -30,6 +30,9 @@ class BrokerConfig:
     # A log segment is sealed and a new one started once it reaches about this size.
     # Compaction works on sealed segments, so smaller means it can start sooner.
     segment_bytes: int = 64 * 1024 * 1024
+    # Compaction rewrites the sealed segments into one file once there are this many
+    # sealed files. 0 turns compaction off.
+    compact_after_segments: int = 4
     ack_timeout_seconds: float = 30.0
     max_delivery_attempts: int = 5
     # Largest frame body the broker will read. Checked before the body is read, so a
