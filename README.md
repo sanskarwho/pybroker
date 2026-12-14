@@ -43,7 +43,7 @@ Core
 - [x] Python client library
 
 Reliability
-- [ ] Write-ahead log with checksums and crash recovery
+- [x] Write-ahead log with checksums and crash recovery
 - [ ] Log compaction
 - [ ] Ack timeouts, retries with backoff, dead-letter queue
 - [ ] Prefetch limits and backpressure
