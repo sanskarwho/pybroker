@@ -34,7 +34,9 @@ import asyncio
 import json
 import logging
 import os
+import re
 import struct
+import sys
 import time
 import zlib
 from collections import deque
@@ -44,8 +46,14 @@ from enum import IntEnum
 from pathlib import Path
 from typing import TypeAlias
 
-from pybroker.config import FsyncPolicy
+from pybroker.config import BrokerConfig, FsyncPolicy
 from pybroker.protocol import JsonValue
+from pybroker.queues import Message
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 logger = logging.getLogger(__name__)
 
@@ -285,8 +293,10 @@ class WriteAheadLog:
         fsync_interval: float,
         segment_bytes: int,
         fsync: Callable[[int], None] = os.fsync,
+        lock: DirectoryLock | None = None,
     ) -> None:
         self._dir = directory
+        self._lock = lock  # released by close()
         self._policy = policy
         self._fsync_interval = fsync_interval
         self._segment_bytes = segment_bytes
@@ -358,6 +368,8 @@ class WriteAheadLog:
         self._wake.set()
         if self._task is not None:
             await asyncio.wait([self._task])
+        if self._lock is not None:
+            self._lock.release()
 
     # --- the writer task -----------------------------------------------------------
 
@@ -490,3 +502,165 @@ def fsync_directory(path: Path) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+# --- the data directory -------------------------------------------------------------
+
+
+class DataDirectoryLockedError(Exception):
+    """Another broker is using the data directory. Two writers would corrupt the log."""
+
+
+class DirectoryLock:
+    """An exclusive lock on a file, held while a broker runs.
+
+    The operating system releases it when the process dies, however it dies, so a
+    killed broker never leaves a stale lock behind.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._fd = -1
+
+    def acquire(self) -> None:
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | _O_BINARY, 0o644)
+        try:
+            if sys.platform == "win32":
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            raise DataDirectoryLockedError(
+                f"{self.path.parent} is in use by another broker"
+            ) from None
+        self._fd = fd
+
+    def release(self) -> None:
+        if self._fd < 0:
+            return
+        fd, self._fd = self._fd, -1
+        if sys.platform == "win32":
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        os.close(fd)  # on POSIX, closing releases the flock
+
+
+# --- recovery -----------------------------------------------------------------------
+
+_SEGMENT_FILE = re.compile(r"^\d{20}" + re.escape(SEGMENT_SUFFIX) + "$")
+
+
+@dataclass(frozen=True)
+class Recovery:
+    """What the log held at start-up."""
+
+    # Messages added and never acked, in log order. ``attempt`` is the number of
+    # DELIVERED records, so delivery counts carry on after a restart.
+    messages: list[Message]
+    next_segment: int  # the number the new active segment gets
+    segments_read: int
+    torn_bytes: int  # cut off the end of the last segment (0 after a clean stop)
+
+
+def recover(directory: Path) -> Recovery:
+    """Replay every segment in ``directory`` and repair a torn tail.
+
+    Raises CorruptLogError, changing nothing, if the log is damaged anywhere a
+    crash cannot explain. Blocking file work: run it before the event loop
+    serves anyone, or in a thread.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    numbers = sorted(int(p.name[:20]) for p in directory.iterdir() if _SEGMENT_FILE.match(p.name))
+    for path in directory.iterdir():
+        if not _SEGMENT_FILE.match(path.name):
+            logger.warning("ignoring unexpected file %s in the log directory", path.name)
+
+    live: dict[str, AddRecord] = {}
+    attempts: dict[str, int] = {}
+    contents: list[tuple[Path, SegmentContents]] = []
+    # Read everything first: corruption must stop start-up before anything is changed.
+    for index, number in enumerate(numbers):
+        path = directory / segment_name(number)
+        segment = read_segment(path, last=index == len(numbers) - 1)
+        contents.append((path, segment))
+        for record in segment.records:
+            if isinstance(record, AddRecord):
+                if record.message_id in live:
+                    raise CorruptLogError(f"{path.name}: message {record.message_id} added twice")
+                live[record.message_id] = record
+            elif isinstance(record, AckRecord):
+                if live.pop(record.message_id, None) is None:
+                    # Its ADD was compacted away, or it was acked twice.
+                    logger.debug("ACK for unknown message %s", record.message_id)
+                attempts.pop(record.message_id, None)
+            elif record.message_id in live:
+                attempts[record.message_id] = attempts.get(record.message_id, 0) + 1
+
+    torn = 0
+    for path, segment in contents:
+        if segment.torn_bytes:
+            torn = segment.torn_bytes
+            logger.warning(
+                "cut %d bytes of a torn record off the end of %s (the broker died writing it)",
+                segment.torn_bytes,
+                path.name,
+            )
+            _truncate(path, segment.valid_bytes)
+        if not segment.records:
+            # Only a header, or nothing: holds no history, so it can go.
+            path.unlink()
+            fsync_directory(directory)
+
+    messages = [
+        Message(id=r.message_id, queue=r.queue, body=r.body, attempt=attempts.get(r.message_id, 0))
+        for r in live.values()
+    ]
+    logger.info("recovered %d messages from %d log segments", len(messages), len(numbers))
+    return Recovery(
+        messages=messages,
+        next_segment=(numbers[-1] + 1) if numbers else 1,
+        segments_read=len(numbers),
+        torn_bytes=torn,
+    )
+
+
+def _truncate(path: Path, size: int) -> None:
+    with path.open("r+b") as file:
+        file.truncate(size)
+        file.flush()
+        os.fsync(file.fileno())
+
+
+WAL_DIRECTORY = "wal"
+LOCK_FILE = "LOCK"
+
+
+async def open_log(
+    config: BrokerConfig, *, fsync: Callable[[int], None] = os.fsync
+) -> tuple[WriteAheadLog, Recovery]:
+    """Lock ``config.data_dir``, recover the log, and start a new active segment.
+
+    Raises DataDirectoryLockedError or CorruptLogError. The lock is held until
+    the returned log is closed.
+    """
+    config.data_dir.mkdir(parents=True, exist_ok=True)
+    lock = DirectoryLock(config.data_dir / LOCK_FILE)
+    lock.acquire()
+    try:
+        directory = config.data_dir / WAL_DIRECTORY
+        recovery = await asyncio.to_thread(recover, directory)
+        log = WriteAheadLog(
+            directory,
+            first_segment=recovery.next_segment,
+            policy=config.fsync,
+            fsync_interval=config.fsync_interval_seconds,
+            segment_bytes=config.segment_bytes,
+            fsync=fsync,
+            lock=lock,
+        )
+        await log.start()
+    except BaseException:
+        lock.release()
+        raise
+    return log, recovery
