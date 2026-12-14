@@ -52,6 +52,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=_DEFAULTS.fsync,
         help="when a write counts as safe; see docs/architecture.md (default: %(default)s)",
     )
+    serve_parser.add_argument(
+        "--fsync-interval",
+        type=float,
+        default=_DEFAULTS.fsync_interval_seconds,
+        help="seconds between fsyncs with --fsync batch (default: %(default)s)",
+    )
     return parser
 
 
@@ -121,7 +127,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
         )
         config = BrokerConfig(
-            host=args.host, port=args.port, data_dir=Path(args.data_dir), fsync=args.fsync
+            host=args.host,
+            port=args.port,
+            data_dir=Path(args.data_dir),
+            fsync=args.fsync,
+            fsync_interval_seconds=args.fsync_interval,
         )
         try:
             return asyncio.run(serve(config))

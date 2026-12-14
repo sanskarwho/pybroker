@@ -23,6 +23,7 @@ import logging
 from collections.abc import Iterable
 from typing import Protocol, assert_never
 
+from pybroker import _failpoints
 from pybroker.config import BrokerConfig
 from pybroker.dispatcher import Dispatcher
 from pybroker.protocol import Ack, Err, Nack, Ok, Publish, Subscribe
@@ -81,7 +82,9 @@ class Broker:
             # Durable before it is queued: a consumer never works on a message
             # that a crash could still make vanish. Durable before the OK: that
             # is what the OK promises.
+            _failpoints.crash_at("publish.before_add")
             await self._log.write(AddRecord(message.id, queue, message.body))
+            _failpoints.crash_at("publish.after_add")
             self.dispatcher.publish(message)
             return Ok(rid=command.rid, id=message.id)
         if isinstance(command, Subscribe):
@@ -94,6 +97,7 @@ class Broker:
             # delete someone else's message at the next recovery.
             self.dispatcher.ack(connection, command.id)
             await self._log.write(AckRecord(command.id))
+            _failpoints.crash_at("ack.after_record")
             return Ok(rid=command.rid)
         if isinstance(command, Nack):
             self.dispatcher.nack(connection, command.id, command.requeue)

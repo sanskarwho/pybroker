@@ -46,6 +46,7 @@ from enum import IntEnum
 from pathlib import Path
 from typing import TypeAlias
 
+from pybroker import _failpoints
 from pybroker.config import BrokerConfig, FsyncPolicy
 from pybroker.protocol import JsonValue
 from pybroker.queues import Message
@@ -315,6 +316,8 @@ class WriteAheadLog:
         # Worker-thread state: touched only inside one to_thread call at a time.
         self._segment = first_segment
         self._fd = -1
+        self._size = 0  # bytes in the active segment
+        self._synced_size = 0  # of which fsynced
         self._last_sync = 0.0
 
     @property
@@ -443,12 +446,21 @@ class WriteAheadLog:
 
     def _write_batch(self, batch: list[bytes]) -> bool:
         """Write one batch. Returns True if it is fsynced too."""
-        _write_all(self._fd, b"".join(batch))
+        data = b"".join(batch)
+        if _failpoints.hit("wal.torn_write"):
+            _write_all(self._fd, data[: len(data) // 2])
+            _failpoints.crash("wal.torn_write")
+        _write_all(self._fd, data)
+        self._size += len(data)
+        if _failpoints.hit("wal.powerloss"):
+            # What a power cut does: bytes the OS held but had not put on disk vanish.
+            os.ftruncate(self._fd, self._synced_size)
+            _failpoints.crash("wal.powerloss")
         synced = False
         if self._policy == "always":
             self._sync()
             synced = True
-        if os.fstat(self._fd).st_size >= self._segment_bytes:
+        if self._size >= self._segment_bytes:
             # Seal this segment: fsynced before the next one exists, so a sealed
             # segment can never have a torn tail.
             if not synced:
@@ -461,6 +473,7 @@ class WriteAheadLog:
 
     def _sync(self) -> None:
         self._fsync(self._fd)
+        self._synced_size = self._size
         self._last_sync = time.monotonic()
 
     def _open_segment(self) -> None:
@@ -468,7 +481,8 @@ class WriteAheadLog:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND | _O_BINARY
         self._fd = os.open(path, flags, 0o644)
         _write_all(self._fd, SEGMENT_HEADER)
-        self._fsync(self._fd)
+        self._size = len(SEGMENT_HEADER)
+        self._sync()
         fsync_directory(self._dir)  # so the new file's name survives a power loss
         logger.debug("started log segment %s", path.name)
 
