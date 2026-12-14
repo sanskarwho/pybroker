@@ -15,7 +15,7 @@ from dataclasses import replace
 
 import pytest
 from fake_broker import Peer, fake_broker
-from helpers import TIMEOUT
+from helpers import TIMEOUT, wait_until
 
 from pybroker.broker import Broker
 from pybroker.client import (
@@ -23,10 +23,21 @@ from pybroker.client import (
     Client,
     CommandTimeoutError,
     ConnectionLostError,
+    Message,
     OutcomeUnknownError,
+    Subscription,
 )
 from pybroker.config import BrokerConfig
-from pybroker.protocol import Err, Hello, Ok, Publish, encode_frame
+from pybroker.protocol import (
+    Ack,
+    Deliver,
+    Err,
+    Hello,
+    Ok,
+    Publish,
+    Subscribe,
+    encode_frame,
+)
 from pybroker.server import Server
 
 Connect = Callable[[], Awaitable[Client]]
@@ -61,6 +72,21 @@ async def connect(broker: tuple[Server, Broker]) -> AsyncIterator[Connect]:
 def queued(broker: tuple[Server, Broker], name: str) -> int:
     queue = broker[1].dispatcher.queue(name)
     return 0 if queue is None else queue.ready_count
+
+
+def in_flight(broker: tuple[Server, Broker], name: str) -> int:
+    queue = broker[1].dispatcher.queue(name)
+    return 0 if queue is None else queue.in_flight_count
+
+
+async def receive(subscription: Subscription, count: int) -> list[Message]:
+    messages = []
+    async with asyncio.timeout(TIMEOUT):
+        async for message in subscription:
+            messages.append(message)
+            if len(messages) == count:
+                break
+    return messages
 
 
 # --- Against the real broker ----------------------------------------------------
@@ -143,6 +169,126 @@ async def test_connecting_to_nothing_raises_os_error() -> None:
     await server.wait_closed()
     with pytest.raises(OSError):
         await Client.connect("127.0.0.1", port)
+
+
+# --- Consuming, against the real broker -----------------------------------------
+
+
+async def test_subscribe_receive_and_ack(connect: Connect, broker: tuple[Server, Broker]) -> None:
+    producer, consumer = await connect(), await connect()
+    ids = [await producer.publish("q", n) for n in range(3)]
+    subscription = await consumer.subscribe("q", prefetch=10)
+    messages = await receive(subscription, 3)
+    assert [(m.id, m.body, m.attempt) for m in messages] == [(i, n, 1) for n, i in enumerate(ids)]
+    for message in messages:
+        assert await message.ack() is True
+    assert (queued(broker, "q"), in_flight(broker, "q")) == (0, 0)
+
+
+async def test_replies_are_matched_while_deliveries_arrive_in_between(connect: Connect) -> None:
+    client = await connect()
+    subscription = await client.subscribe("q", prefetch=100)
+    # Every PUBLISH triggers a DELIVER on the same connection, interleaved with
+    # the OKs for the other publishes.
+    ids = await asyncio.gather(*(client.publish("q", n) for n in range(50)))
+    messages = await receive(subscription, 50)
+    assert {m.id: m.body for m in messages} == {i: n for n, i in enumerate(ids)}
+
+
+async def test_nack_with_requeue_redelivers_and_without_drops(
+    connect: Connect, broker: tuple[Server, Broker]
+) -> None:
+    client = await connect()
+    await client.publish("q", "x")
+    subscription = await client.subscribe("q", prefetch=1)
+    (first,) = await receive(subscription, 1)
+    assert await first.nack(requeue=True) is True
+    (again,) = await receive(subscription, 1)
+    assert (again.id, again.attempt) == (first.id, 2)
+    assert await again.nack(requeue=False) is True
+    assert (queued(broker, "q"), in_flight(broker, "q")) == (0, 0)
+
+
+async def test_settling_a_message_twice_is_refused_locally(connect: Connect) -> None:
+    client = await connect()
+    await client.publish("q", "x")
+    (message,) = await receive(await client.subscribe("q"), 1)
+    assert await message.ack()
+    with pytest.raises(RuntimeError, match="already"):
+        await message.ack()
+    with pytest.raises(RuntimeError, match="already"):
+        await message.nack()
+
+
+async def test_subscribing_again_changes_the_prefetch(connect: Connect) -> None:
+    producer, consumer = await connect(), await connect()
+    first = await consumer.subscribe("q", prefetch=1)
+    for n in range(3):
+        await producer.publish("q", n)
+    await wait_until(lambda: first.buffered == 1)
+    second = await consumer.subscribe("q", prefetch=3)
+    assert second is first and first.prefetch == 3
+    await wait_until(lambda: first.buffered == 3)
+
+
+async def test_a_refused_subscribe_raises_and_registers_nothing(connect: Connect) -> None:
+    client = await connect()
+    await client.publish("a", 1)
+    await client.publish("b", 1)
+    with pytest.raises(BrokerError) as caught:
+        await client.subscribe("c")
+    assert caught.value.code == "QUEUE_LIMIT"
+    assert (await client.subscribe("a")).queue == "a"  # the connection carries on
+
+
+async def test_messages_held_at_close_go_to_another_consumer(
+    connect: Connect, broker: tuple[Server, Broker]
+) -> None:
+    producer, leaving, staying = await connect(), await connect(), await connect()
+    held = await leaving.subscribe("q", prefetch=5)
+    for n in range(3):
+        await producer.publish("q", n)
+    (in_hand,) = await receive(held, 1)  # one in the app's hands, two buffered
+    await wait_until(lambda: held.buffered == 2)
+
+    await leaving.close()
+    # The subscription stops normally; buffered messages are not handed out.
+    assert [m async for m in held] == []
+    with pytest.raises(ConnectionLostError):
+        await in_hand.ack()
+
+    messages = await receive(await staying.subscribe("q", prefetch=5), 3)
+    assert [(m.body, m.attempt) for m in messages] == [(0, 2), (1, 2), (2, 2)]
+
+
+async def test_a_consumer_that_dies_has_its_messages_redelivered(connect: Connect) -> None:
+    producer, dying, staying = await connect(), await connect(), await connect()
+    subscription = await dying.subscribe("q", prefetch=5)
+    await producer.publish("q", "work")
+    (message,) = await receive(subscription, 1)
+    dying._writer.transport.abort()  # as if the process were killed: no clean close
+
+    (again,) = await receive(await staying.subscribe("q"), 1)
+    assert (again.id, again.attempt) == (message.id, 2)
+    assert await again.ack()
+
+
+async def test_a_slow_application_does_not_block_the_connection(
+    connect: Connect, broker: tuple[Server, Broker]
+) -> None:
+    producer, slow, fast = await connect(), await connect(), await connect()
+    slow_subscription = await slow.subscribe("q", prefetch=2)  # never read from
+    for n in range(10):
+        await producer.publish("q", n)
+    await wait_until(lambda: slow_subscription.buffered == 2)
+
+    # The broker holds the rest back for other consumers: prefetch bounds the buffer.
+    messages = await receive(await fast.subscribe("q", prefetch=10), 8)
+    assert sorted(m.body for m in messages) == list(range(2, 10))  # type: ignore[type-var]
+    assert slow_subscription.buffered == 2
+    # The reader never waits for the application, so commands still get replies.
+    assert await slow.publish("other", "x")
+    assert in_flight(broker, "q") == 10
 
 
 # --- Against a scripted fake broker ---------------------------------------------
@@ -329,3 +475,63 @@ async def test_close_waits_for_commands_already_sent() -> None:
         assert await publishing == "m1"
         await closing
         assert client.closed
+
+
+async def test_ack_of_a_message_the_broker_no_longer_holds_returns_false(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def script(peer: Peer) -> None:
+        await peer.hello()
+        subscribe = await peer.receive()
+        assert isinstance(subscribe, Subscribe)
+        await peer.send(Ok(rid=subscribe.rid))
+        await peer.send(Deliver(queue="q", id="m1", body="x", attempt=1))
+        ack = await peer.receive()
+        assert isinstance(ack, Ack)
+        await peer.send(Err(ack.rid, "UNKNOWN_MESSAGE", "not in flight", fatal=False))
+        publish = await peer.receive()
+        assert isinstance(publish, Publish)
+        await peer.send(Ok(rid=publish.rid, id="m2"))
+        assert await peer.receive() is None
+
+    async with fake_broker(script) as port:
+        client = await Client.connect("127.0.0.1", port, command_timeout=TIMEOUT)
+        (message,) = await receive(await client.subscribe("q"), 1)
+        with caplog.at_level(logging.WARNING, logger="pybroker.client"):
+            assert await message.ack() is False  # it will be delivered again (ADR 0006)
+        assert "m1" in caplog.text
+        assert await client.publish("q", 2) == "m2"  # the connection carries on
+        await client.close()
+
+
+async def test_a_lost_connection_ends_subscriptions_with_an_error() -> None:
+    async def script(peer: Peer) -> None:
+        await peer.hello()
+        subscribe = await peer.receive()
+        assert isinstance(subscribe, Subscribe)
+        await peer.send(Ok(rid=subscribe.rid))
+        await peer.send(Deliver(queue="q", id="m1", body="x", attempt=1))
+        peer.close()
+
+    async with fake_broker(script) as port:
+        client = await Client.connect("127.0.0.1", port, command_timeout=TIMEOUT)
+        subscription = await client.subscribe("q")
+        await wait_until(lambda: client.closed)
+        # The buffered message is dropped: it can no longer be acked.
+        with pytest.raises(ConnectionLostError):
+            await receive(subscription, 1)
+        await client.close()
+
+
+async def test_a_deliver_for_a_queue_never_subscribed_ends_the_connection() -> None:
+    async def script(peer: Peer) -> None:
+        await peer.hello()
+        await peer.send(Deliver(queue="other", id="m1", body="x", attempt=1))
+        assert await peer.receive() is None
+
+    async with fake_broker(script) as port:
+        client = await Client.connect("127.0.0.1", port, command_timeout=TIMEOUT)
+        await wait_until(lambda: client.closed)
+        with pytest.raises(ConnectionLostError, match="broke the protocol"):
+            await client.publish("q", 1)
+        await client.close()
