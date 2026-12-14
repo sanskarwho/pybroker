@@ -1,15 +1,519 @@
 """Client library: what applications import to talk to the broker.
 
-Planned API (target, not final):
-    producer = await Producer.connect("127.0.0.1", 5555)
-    await producer.publish("emails", {"to": "asha"})
+Typical use::
 
-    consumer = await Consumer.connect("127.0.0.1", 5555)
-    async for message in consumer.subscribe("emails"):
-        ...  # do the work
-        await message.ack()
+    client = await Client.connect("127.0.0.1", 5555)
+    async with client:
+        message_id = await client.publish("emails", {"to": "asha"})
 
-Also: automatic reconnect, and a small synchronous wrapper for scripts.
+        subscription = await client.subscribe("emails", prefetch=10)
+        async for message in subscription:
+            send_email(message.body)   # must be safe to do twice
+            await message.ack()
 
-Status: not implemented.
+Delivery is at-least-once (ADR 0001): the same message can arrive again, after
+a crash, a disconnect or a lost ack. A consumer must be idempotent: handling a
+message twice must have the same effect as handling it once. ``attempt > 1``
+means it was delivered before, but ``attempt == 1`` does not prove it was not:
+attempt counts restart when the broker does.
+
+Responsibility:
+    - Open the connection and send HELLO before anything else (ADR 0003).
+    - Match each reply to its command by ``rid``, while DELIVER frames for
+      subscriptions arrive in between.
+    - Hand each DELIVER to the right subscription, and send acks on the
+      connection that received the message (ADR 0006).
+    - Turn every way a command can end into a return value or an exception that
+      says what is known about it (see the exception classes below).
+
+How it works: one reader task is the only code that reads the socket. Commands
+register a future in ``_pending`` under their rid just before they are written,
+and the reader resolves it when the reply comes. Replies come back in the order
+commands were sent (the broker handles one at a time), so ``_pending``, in
+insertion order, is also the order the replies will arrive in.
+
+The reader never waits for the application. A subscription's buffer has no
+limit in code, but the broker never sends more than ``prefetch`` unacked
+messages, and a buffered message is unacked, so the buffer holds at most
+``prefetch``. If the reader waited for room instead, the OK for the
+application's own ack would sit unread behind a DELIVER and both would wait
+forever.
+
+Nothing here is durable, and nothing needs to be: the broker is the source of
+truth. If this process dies, the broker sees the connection close and requeues
+what it had handed us. If the broker dies, every command waiting for a reply
+fails with ``OutcomeUnknownError``.
+
+Deliberately not here: automatic reconnect (ADR 0008 explains why), TLS, and
+producer de-duplication.
 """
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import logging
+from collections import deque
+from types import TracebackType
+
+from pybroker.protocol import (
+    DEFAULT_MAX_FRAME_BYTES,
+    PROTOCOL_VERSION,
+    Ack,
+    Command,
+    Deliver,
+    Err,
+    Hello,
+    JsonValue,
+    Nack,
+    Ok,
+    ProtocolError,
+    Publish,
+    Reply,
+    Subscribe,
+    decode_reply,
+    encode_command,
+    encode_frame,
+    read_frame,
+)
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_TIMEOUT_SECONDS = 10.0
+# Unacked messages the broker may send one subscription at once. Also the most a
+# subscription's buffer can hold. Higher is faster; lower spreads work more evenly.
+DEFAULT_PREFETCH = 10
+# How long close() lets the socket flush before cutting it off.
+_CLOSE_TIMEOUT_SECONDS = 1.0
+
+
+# --- Exceptions -----------------------------------------------------------------
+
+
+class ClientError(Exception):
+    """Base class for every error this module raises on purpose."""
+
+
+class BrokerError(ClientError):
+    """The broker answered the command with ERR.
+
+    A non-fatal error (``QUEUE_LIMIT``, ``BAD_FIELD``, ...) means the command was
+    not carried out and the connection is still usable. A fatal one means the
+    broker is closing the connection; the client is then unusable.
+    """
+
+    def __init__(self, code: str, message: str, *, fatal: bool) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+        self.fatal = fatal
+
+
+class ConnectionLostError(ClientError):
+    """The connection is gone.
+
+    Raised as this exact class, it means the command was never sent, so retrying
+    it on a new connection cannot create a duplicate.
+    """
+
+
+class OutcomeUnknownError(ConnectionLostError):
+    """The command was sent, but the connection ended before its reply arrived.
+
+    The broker may or may not have carried it out. Retrying a PUBLISH after this
+    can store the message twice (ADR 0001); consumers must be idempotent.
+    """
+
+
+class CommandTimeoutError(OutcomeUnknownError):
+    """No reply within the command timeout. The client has closed the connection.
+
+    The broker handles one command at a time and replies in order, so a reply
+    that does not come means everything behind it is stuck too.
+    """
+
+
+# --- Client ---------------------------------------------------------------------
+
+
+class Client:
+    """One connection to the broker. Safe to share between tasks.
+
+    Create it with ``await Client.connect(...)``, not the constructor.
+    """
+
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        command_timeout: float,
+        max_frame_bytes: int,
+    ) -> None:
+        self._reader = reader
+        self._writer = writer
+        self._command_timeout = command_timeout
+        self._max_frame_bytes = max_frame_bytes
+        self._rids = itertools.count()
+        # rid -> future, for every command written and not yet answered, in the
+        # order sent. A future whose caller gave up (cancelled) stays here until
+        # its reply arrives, so the order still matches the broker's replies.
+        self._pending: dict[int, asyncio.Future[Ok]] = {}
+        self._send_lock = asyncio.Lock()
+        self._subscriptions: dict[str, Subscription] = {}
+        self._closing = False  # close() was called: no new commands
+        self._lost: str | None = None  # why the connection ended, once it has
+        self._reader_task = asyncio.create_task(self._read_loop())
+
+    @classmethod
+    async def connect(
+        cls,
+        host: str,
+        port: int,
+        *,
+        connect_timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        command_timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+    ) -> Client:
+        """Open a connection and complete the HELLO handshake.
+
+        Raises OSError (including TimeoutError) if the broker cannot be reached,
+        and BrokerError if it refuses the handshake, for example with
+        ``UNSUPPORTED_VERSION``. A failed handshake leaves nothing open.
+        """
+        async with asyncio.timeout(connect_timeout):
+            reader, writer = await asyncio.open_connection(host, port)
+        client = cls(
+            reader, writer, command_timeout=command_timeout, max_frame_bytes=max_frame_bytes
+        )
+        try:
+            ok = await client._call(Hello(rid=client._next_rid()))
+            if ok.version != PROTOCOL_VERSION:
+                raise ClientError(f"broker answered HELLO with version {ok.version!r}")
+        except BaseException:
+            client._shut("the handshake failed", clean=False)
+            await client.close()
+            raise
+        return client
+
+    @property
+    def closed(self) -> bool:
+        """True once the connection has ended, by close() or otherwise."""
+        return self._lost is not None
+
+    async def publish(self, queue: str, body: JsonValue) -> str:
+        """Store ``body`` on ``queue`` and return the id the broker gave it.
+
+        Returning means the broker has the message. On OutcomeUnknownError it may
+        or may not: publishing again can create a duplicate, with a new id.
+        Raises ValueError (before sending) if the body cannot be encoded as JSON or
+        the frame would be larger than ``max_frame_bytes``.
+        """
+        ok = await self._call(Publish(rid=self._next_rid(), queue=queue, body=body))
+        if ok.id is None:
+            self._shut("the broker's OK for PUBLISH had no message id", clean=False)
+            raise OutcomeUnknownError("the broker's OK for PUBLISH had no message id")
+        return ok.id
+
+    async def subscribe(self, queue: str, *, prefetch: int = DEFAULT_PREFETCH) -> Subscription:
+        """Start receiving messages from ``queue``; returns once the broker agreed.
+
+        At most ``prefetch`` messages are unacked at once, counting the ones
+        waiting in the subscription and the ones the application is working on.
+        Subscribing again to the same queue returns the same Subscription with
+        the new prefetch (ADR 0006). There is no unsubscribe: a subscription
+        lasts as long as the connection.
+        """
+        self._check_open()  # a subscription added after _shut would never end
+        subscription = self._subscriptions.get(queue)
+        is_new = subscription is None
+        if subscription is None:
+            # Registered before sending: the first DELIVER can come right behind
+            # the OK, and the reader may handle it before this coroutine resumes.
+            subscription = self._subscriptions[queue] = Subscription(queue, prefetch)
+        try:
+            await self._call(Subscribe(rid=self._next_rid(), queue=queue, prefetch=prefetch))
+        except BrokerError:
+            # Refused, so the broker will send nothing for it. (If the outcome is
+            # unknown, the connection is gone and _shut has ended it already.)
+            if is_new:
+                del self._subscriptions[queue]
+            raise
+        subscription.prefetch = prefetch
+        return subscription
+
+    async def close(self) -> None:
+        """End the connection cleanly.
+
+        New commands are refused at once. Commands already sent get up to the
+        command timeout to be answered; any still waiting after that fail with
+        OutcomeUnknownError. Calling close() again is harmless.
+
+        Subscriptions stop (an ``async for`` over one ends normally), and messages
+        not yet acked, including ones still buffered, go back to the broker,
+        which delivers them again, to another consumer if there is one.
+        """
+        self._closing = True
+        if self._lost is None:
+            waiting = [f for f in self._pending.values() if not f.done()]
+            if waiting:
+                await asyncio.wait(waiting, timeout=self._command_timeout)
+            self._shut("the client was closed", clean=True)
+            try:
+                async with asyncio.timeout(_CLOSE_TIMEOUT_SECONDS):
+                    await self._writer.wait_closed()
+            except OSError:  # includes TimeoutError
+                self._writer.transport.abort()
+        # wait, not await: the reader task never raises, and this does not turn
+        # our own cancellation into something else.
+        await asyncio.wait([self._reader_task])
+
+    async def __aenter__(self) -> Client:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        await self.close()
+
+    # --- sending ------------------------------------------------------------------
+
+    def _next_rid(self) -> int:
+        return next(self._rids)
+
+    async def _settle(self, command: Ack | Nack) -> bool:
+        """Send an ACK or NACK. False if the broker no longer held the message."""
+        try:
+            await self._call(command)
+        except BrokerError as exc:
+            if exc.code != "UNKNOWN_MESSAGE":
+                raise
+            # ADR 0006: not in flight to us any more, so it has been or will be
+            # delivered again. Not a failure for an idempotent consumer.
+            logger.warning(
+                "broker no longer held message %s; it will be delivered again", command.id
+            )
+            return False
+        return True
+
+    def _check_open(self) -> None:
+        if self._lost is not None:
+            raise ConnectionLostError(f"not sent: {self._lost}")
+        if self._closing:
+            raise ConnectionLostError("not sent: the client is closing")
+
+    async def _call(self, command: Command) -> Ok:
+        """Send ``command`` and wait for its OK. An ERR raises BrokerError."""
+        body = encode_command(command)  # ValueError or TypeError for a bad body
+        if len(body) > self._max_frame_bytes:
+            # Checked here because the broker's answer, FRAME_TOO_LARGE, is fatal
+            # and would end every subscription on this connection.
+            raise ValueError(
+                f"command of {len(body)} bytes exceeds the limit of {self._max_frame_bytes}"
+            )
+        frame = encode_frame(body)
+        self._check_open()
+        future: asyncio.Future[Ok] = asyncio.get_running_loop().create_future()
+        sent = False
+        try:
+            async with asyncio.timeout(self._command_timeout):
+                async with self._send_lock:
+                    self._check_open()  # it may have ended while we waited
+                    # Registered under the lock, right before writing, so the
+                    # order of _pending is exactly the order on the wire.
+                    self._pending[command.rid] = future
+                    # write() buffers the whole frame at once, so being
+                    # cancelled during drain() cannot leave half a frame.
+                    self._writer.write(frame)
+                    sent = True
+                    await self._writer.drain()
+                return await future
+        except TimeoutError:
+            name = type(command).__name__.upper()
+            if not sent:
+                self._shut(f"timed out waiting to send {name}", clean=False)
+                raise ConnectionLostError(f"not sent: timed out waiting to send {name}") from None
+            self._shut(f"no reply to {name} in time", clean=False)
+            raise CommandTimeoutError(
+                f"no reply to {name} within {self._command_timeout} s; connection closed"
+            ) from None
+        except ConnectionError as exc:  # drain() found the connection gone
+            self._shut(f"sending failed: {exc}", clean=False)
+            raise OutcomeUnknownError(f"connection lost while sending: {exc}") from exc
+        finally:
+            # If the reader set an exception just as we were cancelled, nobody
+            # would read it and asyncio would log a warning. Mark it as read.
+            if future.done() and not future.cancelled():
+                future.exception()
+
+    # --- receiving ----------------------------------------------------------------
+
+    async def _read_loop(self) -> None:
+        """Read every frame from the broker until the connection ends."""
+        reason = "the broker closed the connection"
+        try:
+            while self._lost is None:
+                body = await read_frame(self._reader, self._max_frame_bytes)
+                if body is None:
+                    break
+                self._on_reply(decode_reply(body))
+        except OSError as exc:  # reset, or the broker died mid-frame (IncompleteFrame)
+            reason = f"connection lost: {exc}"
+        except ProtocolError as exc:
+            logger.error("closing the connection: the broker sent a bad frame: %s", exc)
+            reason = f"the broker broke the protocol: {exc}"
+        except Exception:
+            logger.exception("closing the connection after an unexpected error")
+            reason = "unexpected error in the client's reader"
+        finally:
+            self._shut(reason, clean=False)
+
+    def _on_reply(self, reply: Reply) -> None:
+        if isinstance(reply, Deliver):
+            subscription = self._subscriptions.get(reply.queue)
+            if subscription is None:
+                raise ProtocolError("UNEXPECTED_DELIVER", f"DELIVER from {reply.queue!r}")
+            subscription._push(Message(self, reply))
+            return
+        rid = reply.rid
+        if rid is None:
+            # The broker could not read the rid. Replies come in order, so this
+            # answers the oldest command still waiting.
+            rid = next(iter(self._pending), None)
+        future = self._pending.pop(rid, None) if rid is not None else None
+        if future is None:
+            logger.warning("reply for rid %s, which no command is waiting for", reply.rid)
+        elif not future.done():  # done means the caller gave up waiting
+            if isinstance(reply, Ok):
+                future.set_result(reply)
+            else:
+                future.set_exception(BrokerError(reply.code, reply.message, fatal=reply.fatal))
+        if isinstance(reply, Err) and reply.fatal:
+            self._shut(f"fatal error from the broker: {reply.code}", clean=False)
+
+    # --- ending -------------------------------------------------------------------
+
+    def _shut(self, reason: str, *, clean: bool) -> None:
+        """Mark the connection as ended and fail everything still waiting on it.
+
+        Runs once; later calls do nothing. ``clean`` is True only for close(),
+        which flushes the socket itself; any other ending cuts it off at once.
+        """
+        if self._lost is not None:
+            return
+        self._lost = reason
+        pending = list(self._pending.values())
+        self._pending.clear()
+        for future in pending:
+            if not future.done():
+                future.set_exception(OutcomeUnknownError(f"no reply: {reason}"))
+        for subscription in self._subscriptions.values():
+            subscription._end(None if clean else reason)
+        if clean:
+            self._writer.close()
+        else:
+            logger.info("connection to the broker ended: %s", reason)
+            self._writer.transport.abort()
+
+
+# --- Consuming ------------------------------------------------------------------
+
+
+class Message:
+    """One delivery. Settle it exactly once, with ack() or nack().
+
+    It may be a repeat of a message already handled (see the module docstring),
+    so the work done for it must be safe to do twice. A message belongs to the
+    connection that received it: once that connection ends it cannot be acked,
+    and the broker delivers it again.
+    """
+
+    __slots__ = ("queue", "id", "body", "attempt", "_client", "_settled")
+
+    def __init__(self, client: Client, deliver: Deliver) -> None:
+        self.queue = deliver.queue
+        self.id = deliver.id
+        self.body: JsonValue = deliver.body
+        self.attempt = deliver.attempt  # 1 on first delivery, as far as the broker knows
+        self._client = client
+        self._settled = False
+
+    def __repr__(self) -> str:
+        return f"Message(queue={self.queue!r}, id={self.id!r}, attempt={self.attempt})"
+
+    async def ack(self) -> bool:
+        """Tell the broker the work is done, so it forgets the message.
+
+        Returns True once the broker confirms. Returns False if the broker no
+        longer held it for us (UNKNOWN_MESSAGE): it has been or will be delivered
+        again, which an idempotent consumer can ignore. Raises
+        ConnectionLostError if the connection has ended (the broker then delivers
+        it again) and OutcomeUnknownError if it ended before the reply.
+        """
+        self._mark_settled()
+        return await self._client._settle(Ack(rid=self._client._next_rid(), id=self.id))
+
+    async def nack(self, *, requeue: bool = True) -> bool:
+        """Give the message back: to the front of its queue, or, if not ``requeue``,
+        dropped (there is no dead-letter queue yet). Returns and raises as ack()."""
+        self._mark_settled()
+        command = Nack(rid=self._client._next_rid(), id=self.id, requeue=requeue)
+        return await self._client._settle(command)
+
+    def _mark_settled(self) -> None:
+        # Checked locally: a second ack could only get UNKNOWN_MESSAGE, and it is
+        # a bug in the application, not something that happened on the network.
+        if self._settled:
+            raise RuntimeError(f"message {self.id} was already acked or nacked")
+        self._settled = True
+
+
+class Subscription:
+    """Messages from one queue, in the order the broker sends them.
+
+    Iterate with ``async for``. Several tasks may iterate the same subscription;
+    each message goes to one of them. Iteration ends normally after
+    ``Client.close()`` and raises ConnectionLostError if the connection was lost.
+    Either way, messages still buffered are dropped, not handed out: they can no
+    longer be acked, and the broker delivers them again.
+    """
+
+    def __init__(self, queue: str, prefetch: int) -> None:
+        self.queue = queue
+        self.prefetch = prefetch
+        self._buffer: deque[Message] = deque()
+        self._changed = asyncio.Event()
+        self._ended = False
+        self._lost: str | None = None  # why, if the connection was lost
+
+    @property
+    def buffered(self) -> int:
+        """Messages received and not yet handed to the application."""
+        return len(self._buffer)
+
+    def __aiter__(self) -> Subscription:
+        return self
+
+    async def __anext__(self) -> Message:
+        while True:
+            if self._ended:
+                if self._lost is not None:
+                    raise ConnectionLostError(self._lost)
+                raise StopAsyncIteration
+            if self._buffer:
+                return self._buffer.popleft()
+            self._changed.clear()
+            await self._changed.wait()
+
+    def _push(self, message: Message) -> None:
+        self._buffer.append(message)
+        self._changed.set()
+
+    def _end(self, lost: str | None) -> None:
+        self._ended = True
+        self._lost = lost
+        self._buffer.clear()
+        self._changed.set()
