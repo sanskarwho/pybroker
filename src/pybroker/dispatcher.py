@@ -24,8 +24,10 @@ Because ``publish``, ``subscribe``, ``ack`` and ``nack`` never send anything
 themselves, a DELIVER triggered by a command cannot overtake the reply to it.
 
 Not durable: a crash loses all of this. That is by design, since "who holds what"
-only means something while those connections exist. After a restart (once the
-write-ahead log exists) every unacked message is simply ready again.
+only means something while those connections exist. After a restart every
+unacked message is simply ready again, with the attempt count the log kept:
+``on_deliver`` is called for each message handed out, and the broker writes a
+DELIVERED record for it.
 
 Not here yet (layer 2): ack timeouts, retries with backoff, the dead-letter queue.
 """
@@ -35,6 +37,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -85,7 +88,10 @@ class _Client:
 class Dispatcher:
     """Owns the queues and decides which consumer receives each message."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_deliver: Callable[[Message], None] | None = None) -> None:
+        # Called with each message as it is handed to a consumer. Must not raise
+        # or block: it runs inside the synchronous pump.
+        self._on_deliver = on_deliver
         self._queues: dict[str, MessageQueue] = {}
         # Per queue, the subscriptions in round-robin order. The front is next.
         self._consumers: dict[str, deque[_Subscription]] = {}
@@ -112,6 +118,18 @@ class Dispatcher:
         """Add ``message`` to its queue and deliver it if a consumer has room."""
         self._queue(message.queue).put(message)
         self._pump(message.queue)
+
+    def restore(self, messages: Iterable[Message]) -> None:
+        """Put messages recovered from the log on their queues, in the order given.
+
+        Each keeps its ``attempt``, so the next delivery continues the count.
+        """
+        names: set[str] = set()
+        for message in messages:
+            self._queue(message.queue).put(message)
+            names.add(message.queue)
+        for name in names:
+            self._pump(name)
 
     def subscribe(self, connection: Sender, queue: str, prefetch: int) -> None:
         """Start delivering from ``queue`` to ``connection``, at most ``prefetch`` unacked.
@@ -239,6 +257,8 @@ class Dispatcher:
             assert message is not None  # ready_count was not zero
             subscription.unacked[message.id] = message
             self._in_flight[message.id] = subscription
+            if self._on_deliver is not None:
+                self._on_deliver(message)
             client = self._clients[subscription.connection]
             client.outbox.append((subscription, message))
             client.wake.set()

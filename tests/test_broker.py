@@ -1,4 +1,4 @@
-"""Tests for the command handler: router, queues and dispatcher together, no network."""
+"""Tests for the command handler: router, queues, dispatcher and a fake log, no network."""
 
 from __future__ import annotations
 
@@ -11,8 +11,10 @@ import pytest
 
 from pybroker.broker import Broker
 from pybroker.config import BrokerConfig
-from pybroker.protocol import Ack, Deliver, Err, Nack, Ok, Publish, Reply, Subscribe
+from pybroker.protocol import Ack, Deliver, Err, JsonValue, Nack, Ok, Publish, Reply, Subscribe
+from pybroker.queues import Message
 from pybroker.server import Connection
+from pybroker.storage import AckRecord, AddRecord, DeliveredRecord, Record, StorageError
 
 
 class FakeConnection:
@@ -40,9 +42,35 @@ async def settle() -> None:
         await asyncio.sleep(0)
 
 
+class FakeLog:
+    """Records what the broker writes. ``gate`` holds writes until it is set."""
+
+    def __init__(self) -> None:
+        self.records: list[Record] = []
+        self.durable: list[Record] = []
+        self.gate = asyncio.Event()
+        self.gate.set()
+        self.error: StorageError | None = None
+
+    async def write(self, record: Record) -> None:
+        self.records.append(record)
+        await self.gate.wait()
+        if self.error is not None:
+            raise self.error
+        self.durable.append(record)
+
+    def delivered(self, message_id: str) -> None:
+        self.records.append(DeliveredRecord(message_id))
+
+
 @pytest.fixture
-def broker(config: BrokerConfig) -> Broker:
-    return Broker(replace(config, max_queues=2))
+def log() -> FakeLog:
+    return FakeLog()
+
+
+@pytest.fixture
+def broker(config: BrokerConfig, log: FakeLog) -> Broker:
+    return Broker(replace(config, max_queues=2), log)
 
 
 async def test_publish_returns_a_broker_chosen_id(broker: Broker) -> None:
@@ -109,3 +137,90 @@ async def test_disconnected_returns_messages_to_the_queue(broker: Broker) -> Non
     await broker.disconnected(consumer)
     queue = broker.dispatcher.queue("q")
     assert queue is not None and (queue.ready_count, queue.in_flight_count) == (1, 0)
+
+
+# --- the write-ahead log ------------------------------------------------------------
+
+
+async def publish(broker: Broker, queue: str = "q", body: JsonValue = None) -> str:
+    reply = await broker.handle(fake(), Publish(rid=1, queue=queue, body=body))
+    assert isinstance(reply, Ok) and reply.id is not None
+    return reply.id
+
+
+async def test_no_ok_and_no_delivery_until_the_add_is_durable(broker: Broker, log: FakeLog) -> None:
+    consumer = fake()
+    await broker.handle(consumer, Subscribe(rid=1, queue="q", prefetch=5))
+    log.gate.clear()
+    publishing = asyncio.create_task(broker.handle(fake(), Publish(rid=2, queue="q", body=7)))
+    await settle()
+    assert not publishing.done()
+    assert sent(consumer) == []  # not queued yet: a crash now must not leave it delivered
+    assert len(log.records) == 1 and isinstance(log.records[0], AddRecord)
+
+    log.gate.set()
+    reply = await publishing
+    assert isinstance(reply, Ok)
+    assert log.durable == [AddRecord(reply.id or "", "q", 7)]
+    await settle()
+    assert [r.id for r in sent(consumer) if isinstance(r, Deliver)] == [reply.id]
+
+
+async def test_ack_waits_for_its_record(broker: Broker, log: FakeLog) -> None:
+    message_id = await publish(broker)
+    consumer = fake()
+    await broker.handle(consumer, Subscribe(rid=1, queue="q", prefetch=1))
+    log.gate.clear()
+    acking = asyncio.create_task(broker.handle(consumer, Ack(rid=2, id=message_id)))
+    await settle()
+    assert not acking.done()
+    log.gate.set()
+    assert await acking == Ok(rid=2)
+    assert log.durable[-1] == AckRecord(message_id)
+
+
+async def test_deliveries_are_recorded(broker: Broker, log: FakeLog) -> None:
+    message_id = await publish(broker)
+    consumer = fake()
+    await broker.handle(consumer, Subscribe(rid=1, queue="q", prefetch=1))
+    await broker.handle(consumer, Nack(rid=2, id=message_id, requeue=True))
+    deliveries = [r for r in log.records if isinstance(r, DeliveredRecord)]
+    assert deliveries == [DeliveredRecord(message_id)] * 2
+    # A requeue writes nothing durable: the message is still owed.
+    assert not any(isinstance(r, AckRecord) for r in log.records)
+
+
+async def test_nack_without_requeue_writes_an_ack_record(broker: Broker, log: FakeLog) -> None:
+    message_id = await publish(broker)
+    consumer = fake()
+    await broker.handle(consumer, Subscribe(rid=1, queue="q", prefetch=1))
+    assert await broker.handle(consumer, Nack(rid=2, id=message_id, requeue=False)) == Ok(rid=2)
+    assert log.durable[-1] == AckRecord(message_id)
+
+
+async def test_a_refused_ack_writes_nothing(broker: Broker, log: FakeLog) -> None:
+    message_id = await publish(broker)
+    owner, stranger = fake(), fake()
+    await broker.handle(owner, Subscribe(rid=1, queue="q", prefetch=1))
+    before = list(log.records)
+    for command in (Ack(rid=2, id=message_id), Nack(rid=3, id=message_id, requeue=False)):
+        reply = await broker.handle(stranger, command)
+        assert isinstance(reply, Err) and reply.code == "UNKNOWN_MESSAGE"
+    assert log.records == before
+
+
+async def test_a_failed_log_propagates_and_queues_nothing(broker: Broker, log: FakeLog) -> None:
+    log.error = StorageError("disk on fire")
+    with pytest.raises(StorageError):
+        await broker.handle(fake(), Publish(rid=1, queue="q", body=None))
+    queue = broker.dispatcher.queue("q")
+    assert queue is None or len(queue) == 0
+
+
+async def test_restored_messages_continue_their_attempt_count(broker: Broker) -> None:
+    broker.restore([Message(id="m1", queue="old", body=1, attempt=2)])
+    assert "old" in broker.router.queues
+    consumer = fake()
+    await broker.handle(consumer, Subscribe(rid=1, queue="old", prefetch=1))
+    await settle()
+    assert sent(consumer)[-1] == Deliver(queue="old", id="m1", body=1, attempt=3)

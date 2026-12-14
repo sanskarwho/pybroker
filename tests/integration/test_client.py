@@ -39,13 +39,14 @@ from pybroker.protocol import (
     encode_frame,
 )
 from pybroker.server import Server
+from pybroker.storage import WriteAheadLog
 
 Connect = Callable[[], Awaitable[Client]]
 
 
 @pytest.fixture
-async def broker(config: BrokerConfig) -> AsyncIterator[tuple[Server, Broker]]:
-    broker = Broker(replace(config, max_queues=2))
+async def broker(config: BrokerConfig, log: WriteAheadLog) -> AsyncIterator[tuple[Server, Broker]]:
+    broker = Broker(replace(config, max_queues=2), log)
     server = Server(config, broker)
     await server.start()
     yield server, broker
