@@ -73,16 +73,22 @@ async with client:
 > **Consumers must be idempotent.** Delivery is at-least-once: after a crash, a disconnect or a
 > lost ack, the same message is delivered again, and handling it twice must do no harm.
 
-`pybroker serve` is disabled until the write-ahead log exists, because until then an `OK` for a
-publish does not survive a crash ([ADR 0007](docs/decisions/0007-no-runnable-broker-before-the-log.md)).
-The tests run the broker in-process.
+Run the broker:
+
+```
+pybroker serve --port 5555 --data-dir data       # --fsync always (default) | batch | never
+```
+
+An `OK` for a publish means the message is in the write-ahead log and fsynced, so it survives a
+crash and a restart ([ADR 0009](docs/decisions/0009-write-ahead-log.md)). If the log is damaged
+anywhere but its last record, the broker refuses to start rather than guess.
 
 ## Project layout
 
 ```
 src/pybroker/    the broker and client library
 tests/           unit and integration tests
-tests/crash/     tests that kill the broker mid-run
+tests/crash/     tests that kill the broker mid-run (pytest -m crash)
 benchmarks/      scripts behind the numbers in this README
 docs/            architecture, protocol and design decisions
 ```

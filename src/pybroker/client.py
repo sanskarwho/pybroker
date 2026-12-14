@@ -15,7 +15,7 @@ Delivery is at-least-once (ADR 0001): the same message can arrive again, after
 a crash, a disconnect or a lost ack. A consumer must be idempotent: handling a
 message twice must have the same effect as handling it once. ``attempt > 1``
 means it was delivered before, but ``attempt == 1`` does not prove it was not:
-attempt counts restart when the broker does.
+the broker records deliveries best effort, so a crash can make a count low.
 
 Responsibility:
     - Open the connection and send HELLO before anything else (ADR 0003).

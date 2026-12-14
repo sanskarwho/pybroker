@@ -1,9 +1,9 @@
 # Architecture
 
-Status: **in progress.** The wire protocol, the network server, the router, the in-memory
-queues and the dispatcher are built and wired together, and the client library talks to them;
-storage is still a design draft. Update this file as each piece lands, and record any changed decision as an ADR
-in `docs/decisions/`.
+Status: **in progress.** The wire protocol, the network server, the router, the queues, the
+dispatcher, the write-ahead log and the client library are built, and `pybroker serve` runs a
+durable broker. Compaction, retries and backpressure are next. Update this file as each piece
+lands, and record any changed decision as an ADR in `docs/decisions/`.
 
 ## Components
 
@@ -14,7 +14,7 @@ in `docs/decisions/`.
 | Protocol | Frames and encodes commands | server |
 | Router | Chooses the queue for a message | server, queues |
 | Queues | Hold waiting and in-flight messages | router, storage, dispatcher |
-| Storage | Write-ahead log, recovery, compaction | queues |
+| Storage | Write-ahead log, recovery (later: compaction) | command handler, `serve` |
 | Dispatcher | Delivers, tracks acks (later: retries, dead letters) | queues, server |
 | Client library | What applications import: publish, subscribe, ack | the broker, over the network |
 
@@ -41,8 +41,7 @@ The server stores nothing, so a broker crash loses nothing here: clients see the
 drop, and treat any command without a reply as unknown.
 
 Known gaps: there is no limit on the number of connections and no idle timeout, so a client that
-sends half a frame and stalls keeps its connection open. `pybroker serve` does not start the
-server yet, on purpose: see the durability gap under the command handler.
+sends half a frame and stalls keeps its connection open.
 
 ## Router
 
@@ -66,7 +65,7 @@ Unknown queues are created on first use, up to `BrokerConfig.max_queues`
 | Cap on the number of queues | A client cannot grow the broker without limit | Queues are not deleted yet, so the cap is permanent once reached |
 | `restore` ignores the cap | Refusing a queue with stored messages would strand them | The count can exceed `max_queues` after a restart |
 | Synchronous, no locks | No `await` between "is it new?" and "add it", so two tasks cannot both pass the cap | Must stay free of I/O; anything slow belongs elsewhere |
-| Names not re-validated | `protocol.py` already checks them; storage checks again before using one as a file name | The router trusts its callers |
+| Names not re-validated | `protocol.py` already checks them | The router trusts its callers |
 
 **If the broker crashes**, the router's set of names is lost, and that is fine because it is not
 the source of truth. Queues that held messages are rebuilt from the log through `restore`. Empty
@@ -102,19 +101,13 @@ holds, since that can only be a bug. Message ids are random and chosen by the br
 | Synchronous, no locks | No `await` inside, so each operation runs whole | Must stay free of I/O |
 
 **If the broker crashes**, everything in the queues is lost; they are not durable by themselves.
-The write-ahead log will be: recovery replays each `ADD` record with `put` and leaves out every
-message that has an `ACK` record. In-flight state is deliberately not saved, so after a restart
-every unacked message is ready again (the "after delivery, before the consumer acks" row of the
-crash table below).
+The write-ahead log is: recovery puts back every message that has an `ADD` record and no `ACK`
+record, in log order, with `attempt` set to the number of its `DELIVERED` records. In-flight
+state is deliberately not saved, so after a restart every unacked message is ready again (the
+"after delivery, before the consumer acks" row of the crash table below).
 
 Known gaps:
 
-- **No durability yet.** Everything is wired, so the broker can now send an `OK` for `PUBLISH`
-  while the message is only in memory. That is why `pybroker serve` stays disabled until the
-  write-ahead log exists ([ADR 0007](decisions/0007-no-runnable-broker-before-the-log.md)).
-- **Attempt counts restart after a crash**, because deliveries are not logged. A message that
-  keeps crashing the broker could dodge the dead-letter limit. The retries feature must decide
-  whether to log deliveries.
 - **No limit on queue length.** A producer faster than its consumers grows memory until the
   broker dies. This belongs to the producer backpressure feature, which will choose between
   refusing and slowing the producer.
@@ -126,21 +119,26 @@ with. For each command it calls the router and then the dispatcher:
 
 | Command | Does | Reply |
 |---|---|---|
-| `PUBLISH` | `router.route`, give the message a new id, `dispatcher.publish` | `OK` with the id |
+| `PUBLISH` | `router.route`, give the message a new id, write `ADD` and wait, `dispatcher.publish` | `OK` with the id |
 | `SUBSCRIBE` | `router.declare`, `dispatcher.subscribe` | `OK` |
-| `ACK` | `dispatcher.ack` | `OK` |
-| `NACK` | `dispatcher.nack` | `OK` |
+| `ACK` | `dispatcher.ack`, write `ACK` and wait | `OK` |
+| `NACK` | `dispatcher.nack`; without requeue, write `ACK` and wait | `OK` |
 
 `QueueLimitError` and `UnknownMessageError` become a non-fatal `ERR` with the command's `rid`.
 Both are raised before anything changes, so "failed" is the whole truth and the connection
-carries on. Any other exception is a bug and propagates, so the server closes the connection
-without a reply.
+carries on. Any other exception, including a failed log (`StorageError`), propagates, so the
+server closes the connection without a reply.
 
-**The durability gap.** Until the write-ahead log exists, the `OK` for `PUBLISH` means "in
-memory", not "safe". Rather than ship a broker that breaks the protocol's promise,
-`pybroker serve` stays disabled; tests build a `Server` with a `Broker` directly
-([ADR 0007](decisions/0007-no-runnable-broker-before-the-log.md)). The handler marks where the
-`ADD` record will be written: after routing, before the queue, before the `OK`.
+**Where the log is written** ([ADR 0009](decisions/0009-write-ahead-log.md)). The `ADD` record is
+durable before the message is queued, so a consumer never works on a message a crash could still
+erase, and before the `OK`, because that is what the `OK` promises. For `ACK`, the dispatcher
+runs first: it refuses an ack from a connection that does not hold the message, and an `ACK`
+record written for such an ack would delete someone else's message at the next recovery. The
+dispatcher calls back for every message it hands out, and the handler appends a `DELIVERED`
+record without waiting.
+
+The handler sees the log through a two-method `Log` protocol (`write`, `delivered`), so its unit
+tests use a fake and need no disk.
 
 ## Dispatcher
 
@@ -162,7 +160,8 @@ holds more than the prefetch.
 
 The rules for acks are in [ADR 0006](decisions/0006-delivery-and-ack-rules.md): an ack from a
 connection that does not hold the message gets `UNKNOWN_MESSAGE`; `NACK` with `requeue: false`
-drops the message with a warning, since there is no dead-letter queue yet; and a second
+drops the message with a warning (an `ACK` record is written), since there is no dead-letter
+queue yet; and a second
 `SUBSCRIBE` to the same queue only changes the prefetch.
 
 When a connection ends, `disconnect` requeues everything it held (newest first, so the oldest
@@ -189,17 +188,17 @@ flight until `disconnect` requeues them; the server always calls it. Any other e
 the task logs it and closes the connection, so that `disconnect` still runs and nothing is stuck.
 
 **If the broker crashes**, all of this is lost, and that is by design: who holds what only means
-something while those connections exist, and a crash ends all of them. Once the write-ahead log
-exists, every unacked message is simply ready again after a restart. A consumer that crashes is
-handled live by `disconnect`.
+something while those connections exist, and a crash ends all of them. After a restart every
+unacked message is simply ready again, from the log. A consumer that crashes is handled live by
+`disconnect`.
 
-| Crash happens... | Client saw | Today (no log) | With the log |
-|---|---|---|---|
-| During `PUBLISH`, before `OK` | No reply | Lost; the producer retries | Same, or a duplicate if the `ADD` was written |
-| After `OK`, before delivery | `OK` | **Lost: the durability gap** | Replayed and delivered |
-| In an outbox, not yet sent | Nothing | Lost | Replayed; the consumer never saw it, so no duplicate |
-| `DELIVER` sent, not yet acked | The message | Lost | Replayed and delivered again (the at-least-once duplicate); an old ack gets `UNKNOWN_MESSAGE` |
-| `ACK` received, before `OK` | No reply | Gone | Gone if the `ACK` record was written, else delivered again |
+| Crash happens... | Client saw | After a restart |
+|---|---|---|
+| During `PUBLISH`, before `OK` | No reply | Not stored, or stored if the `ADD` was written; a retry may duplicate it |
+| After `OK`, before delivery | `OK` | Replayed and delivered |
+| In an outbox, not yet sent | Nothing | Replayed; the consumer never saw it, so no duplicate |
+| `DELIVER` sent, not yet acked | The message | Delivered again with `attempt` + 1 (the at-least-once duplicate); an old ack gets `UNKNOWN_MESSAGE` |
+| `ACK` received, before `OK` | No reply | Gone if the `ACK` record was written, else delivered again |
 
 Known gaps:
 
@@ -211,6 +210,83 @@ Known gaps:
 - **No order across consumers.** Each consumer sees its messages in queue order; with several
   consumers, or after a requeue, there is no overall order.
 - **No `UNSUBSCRIBE`.** A subscription ends only when its connection does.
+
+## Storage: the write-ahead log
+
+Built in `src/pybroker/storage.py`; the decisions are in
+[ADR 0009](decisions/0009-write-ahead-log.md). Every change that must survive a crash is appended
+to a log before it is acknowledged, and start-up replays the log to rebuild the queues.
+
+```
+data/
+  LOCK                          held by the running broker
+  wal/00000000000000000001.seg  sealed: full, fsynced, never written again
+  wal/00000000000000000002.seg  active: appended to
+```
+
+One log serves every queue, split into segments of about `segment_bytes`. A new segment starts
+when one is full and on every start. Each record is:
+
+```
+| length 4B | type 1B | CRC32(length, type) 4B | CRC32(payload) 4B | payload: JSON |
+```
+
+| Record | Payload | Written when | Waits for the disk? |
+|---|---|---|---|
+| `ADD` | `id`, `queue`, `body` | `PUBLISH`, before the message is queued and before `OK` | per the fsync policy |
+| `ACK` | `id` | `ACK`, or `NACK` without requeue, after the dispatcher accepted it, before `OK` | per the fsync policy |
+| `DELIVERED` | `id` | each time the dispatcher hands the message out | no: best effort |
+
+**How a record becomes durable.** `append` runs on the event loop: it encodes the record, adds it
+to an in-memory batch and returns a sequence number, without blocking. One writer task hands the
+whole batch to a worker thread, which writes it, fsyncs if the policy says so, and seals the
+segment if it is full. Commands then wait for their sequence number. Records that arrive while a
+batch is being written and fsynced go into the next batch and share its fsync: group commit, with
+no added delay.
+
+**Recovery**, before the server listens: take the lock; read every segment in order; keep each
+`ADD` that has no `ACK`, in log order, with `attempt` = its `DELIVERED` count; delete segments
+that hold no records; `Router.restore` the queue names and `Dispatcher.restore` the messages.
+
+At the first bad record (incomplete, a wrong checksum, or a length past the end of the file),
+recovery looks for a good record after it. JSON payloads never contain a raw byte below 0x20, and
+a valid header always does, so a good record cannot hide inside a torn one.
+
+| Where the bad record is | Good record after it? | Meaning | Recovery |
+|---|---|---|---|
+| Last segment | No | Torn tail: the broker died while writing | Cut it off, fsync, log a warning, carry on |
+| Last segment | Yes | Corruption: a crash cannot cause this | Refuse to start (exit 2), change nothing |
+| A sealed segment | Any | Corruption: it was fsynced before the next segment existed | Refuse to start (exit 2), change nothing |
+
+A write or fsync that fails puts the log in a failed state: waiting commands get no reply, and the
+broker stops (exit 1). The fsync is not retried, because the OS may already have dropped the
+data, and a retry that "succeeds" would hide the loss.
+
+| Choice | Why | Cost |
+|---|---|---|
+| One log for all queues | One fsync covers a batch from any number of queues | Compaction must copy live records rather than delete a queue's file |
+| Segments | Compaction rewrites sealed files nobody writes to; Windows cannot replace an open file | More files; recovery must read them in order |
+| Two checksums per record | The header checksum makes the length trustworthy, and makes scanning for a later good record cheap | 13 bytes per record |
+| Refuse to start on corruption | Skipping could silently drop messages producers were told are safe | A human must look; there is no repair tool yet |
+| `DELIVERED` best effort | Attempt counts survive restarts without an fsync per delivery | A crash can leave a count one or two low |
+| `ACK` waits for the disk under `always` | Every `OK` means "on disk", so an acked message never comes back | One more fsync wait per message; group commit shares it |
+| All file work in one worker thread | The event loop never waits on the disk; the files need no locks | A write can queue behind an fsync that is already running |
+| `LOCK` file | Two brokers on one log would corrupt it | None worth noting; the OS releases it when the process dies |
+
+**If the broker crashes**, the crash table below says what happens at each step. Every row has a
+test in `tests/crash/`, which runs `pybroker serve` as a subprocess. A test kills it either from
+outside (`kill()`, when the test knows the exact step) or from inside, with a failpoint:
+`PYBROKER_FAILPOINT=publish.after_add` makes the broker call `os._exit(77)` at that exact step, on
+any OS. The `wal.powerloss` failpoint also cuts the log back to its last fsync, to show what each
+fsync policy keeps after a power cut.
+
+Known gaps:
+
+- **The log grows forever.** Compaction is the next feature.
+- **No repair tool** for a corrupt log.
+- **Recovery reads each segment whole** into memory (tens of MiB at most).
+- **Under `always`, one producer's rate is bounded by fsync latency**, because each connection has
+  one command in flight. Many producers share fsyncs.
 
 ## Client library
 
@@ -230,8 +306,8 @@ async with client:
 **Consumers must be idempotent.** Delivery is at-least-once, so the same message can arrive
 again after a crash, a disconnect or a lost ack, and doing its work twice must have the same
 effect as doing it once (for example, record the message id with the result and skip ids already
-done). `attempt > 1` means it was delivered before, but `attempt == 1` does not prove it was not,
-because attempt counts restart with the broker.
+done). `attempt > 1` means it was delivered before, but `attempt == 1` does not prove it was not:
+the broker records deliveries best effort, so a crash can make a count come out low.
 
 How it works:
 
@@ -299,8 +375,8 @@ truth.
 |---|---|---|
 | Broker, during `connect` | `connect` raises | Nothing happened |
 | Broker, `PUBLISH` sent, no `OK` | `OutcomeUnknownError` | It may be stored; publishing again may duplicate it |
-| Broker, after the `OK` for `PUBLISH` | The id | Lost today (ADR 0007); replayed once the log exists |
-| Broker, consumer holding messages | Iteration raises; `ack` raises | Buffered ones are dropped. With the log, all of them are redelivered after a restart, including work already done |
+| Broker, after the `OK` for `PUBLISH` | The id | Replayed from the log after a restart |
+| Broker, consumer holding messages | Iteration raises; `ack` raises | Buffered ones are dropped. All of them are redelivered after a restart, including work already done |
 | Broker, `ACK` sent, no `OK` | `OutcomeUnknownError` | Acked or redelivered; idempotency covers both |
 | Client process, after `PUBLISH` was written | Nothing (dead) | It may be stored; a restarted application may publish it again |
 | Client process, holding unacked messages | Nothing (dead) | The OS closes the socket; the broker requeues them for other consumers with `attempt` + 1 |
@@ -319,13 +395,15 @@ Known gaps:
 1. A producer sends `PUBLISH` for a queue.
 2. The server reads the frame and decodes the command.
 3. The router finds the target queue.
-4. Storage appends an `ADD` record to the log (and fsyncs, depending on policy).
+4. Storage appends an `ADD` record to the log, and the handler waits until it is durable
+   (fsynced, under the default policy).
 5. The queue enqueues the message.
 6. The server replies `OK` to the producer. This reply is the promise that the message is safe,
    so it is sent only after step 4.
 7. The dispatcher takes the message from the queue, marks it in flight (a deadline comes with
-   ack timeouts), and delivers it to a consumer.
-8. The consumer sends `ACK`. Storage appends an `ACK` record and the queue forgets the message.
+   ack timeouts), appends a `DELIVERED` record without waiting, and delivers it to a consumer.
+8. The consumer sends `ACK`. The queue forgets the message, storage appends an `ACK` record, and
+   the `OK` is sent once that is durable.
 
 ## Delivery guarantee
 
@@ -335,26 +413,33 @@ more than once. Consumers must handle a repeat safely. See
 
 ## What happens if the broker crashes at each step
 
-This table is the heart of the design. Every row needs a crash test in `tests/crash/`.
+This table is the heart of the design. Every row has a crash test in
+`tests/crash/test_crash_recovery.py` (run them with `pytest -m crash`).
 
-| Crash happens... | What the producer or consumer saw | What happens after restart |
-|---|---|---|
-| Before the `ADD` record is written | No `OK` | Nothing was stored. The producer retries. No loss. |
-| During the `ADD` write (half-written record) | No `OK` | The checksum of the last record fails and recovery discards it. Same as above. |
-| After `ADD` is written, before `OK` is sent | No `OK` | The message is replayed into the queue. If the producer retries, there is a duplicate. Producer-supplied message ids can let the broker drop it. |
-| After `OK`, before delivery | `OK` | The log replay puts the message back in the queue. Delivered normally. |
-| After delivery, before the consumer acks | Message received | No `ACK` record exists, so the message is queued again and delivered again. This is the at-least-once duplicate. |
-| After the consumer finishes, before `ACK` reaches the broker | Work done, ack lost | Same as the row above. Consumers must be idempotent. |
-| After the `ACK` record is written | Ack accepted | The message is gone for good. |
+| Crash happens... | What the producer or consumer saw | What happens after restart | Test |
+|---|---|---|---|
+| Before the `ADD` record is written | No `OK` | Nothing was stored. The producer retries. No loss. | `test_crash_before_the_add_is_written` |
+| During the `ADD` write (half-written record) | No `OK` | The last record is torn; recovery cuts it off. Same as above. | `test_crash_during_the_add_write` |
+| After `ADD` is written, before `OK` is sent | No `OK` | The message is replayed into the queue. If the producer retries, there is a duplicate. Producer-supplied message ids can let the broker drop it. | `test_crash_after_the_add_is_durable_before_the_ok` |
+| After `OK`, before delivery | `OK` | The log replay puts the message back in the queue. Delivered normally. | `test_crash_after_the_ok_before_delivery` |
+| After delivery, before the consumer acks | Message received | No `ACK` record exists, so the message is queued again and delivered again, with `attempt` + 1. This is the at-least-once duplicate. | `test_crash_after_delivery_before_the_ack` |
+| After the consumer finishes, before `ACK` reaches the broker | Work done, ack lost | Same as the row above. Consumers must be idempotent. | same test: the broker cannot tell the two apart |
+| After the `ACK` record is written, before its `OK` | No reply to the ack | The message is gone for good. | `test_crash_after_the_ack_record_before_its_ok` |
+| After the `OK` for `ACK` | Ack accepted | The message is gone for good. | `test_crash_after_the_ok_for_an_ack` |
 
 ## The fsync trade-off
 
 A write the operating system has accepted may still sit in a memory buffer, not yet on the disk.
+That buffer survives the broker's process dying, but not the machine losing power.
 
-- `always`: fsync before replying `OK`. Safe. Slowest. This is the default.
-- `batch`: fsync every few milliseconds. Faster, but a crash can lose messages that were already
-  acknowledged to producers, up to one batch.
-- `never`: leave it to the operating system. For benchmarks only.
+| Policy (`--fsync`) | `OK` sent after | Survives a broker crash | Survives a power cut |
+|---|---|---|---|
+| `always` (default) | fsync | yes | yes |
+| `batch` | the write to the OS; fsync within `fsync_interval_seconds` (5 ms) | yes | may lose up to one interval of acknowledged messages |
+| `never` | the write to the OS; fsync only when a segment is sealed or the broker stops | yes | may lose whatever the OS had not flushed. For benchmarks only |
+
+`test_power_loss_with_fsync_always_loses_nothing_acknowledged` and
+`test_power_loss_with_fsync_batch_can_lose_acknowledged_messages` show the difference.
 
 The benchmark numbers in the README must always state which policy was used.
 
@@ -363,6 +448,5 @@ The benchmark numbers in the README must always state which policy was used.
 - De-duplication window for producer-supplied message ids. The protocol already accepts an
   optional `id` on `PUBLISH` ([ADR 0002](decisions/0002-wire-protocol-v1.md)); the broker does
   not use it yet.
-- One log file for all queues, or one per queue?
-- Log segment size and when compaction runs.
+- When compaction runs.
 - Whether consumers pull or the broker pushes (draft assumes push with a prefetch limit).

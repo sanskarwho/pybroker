@@ -9,10 +9,10 @@ Every message is in exactly one place: the ready line, the in-flight table, or
 gone (acked). The queue only moves messages between these places; the dispatcher
 decides when. It knows nothing about connections or time, so it is tested alone.
 
-Not durable: a crash loses everything here. The write-ahead log (not built yet)
-makes messages survive, and recovery rebuilds queues with ``put``. In-flight
-state is deliberately not saved, so after a restart every unacked message is
-ready again, and ``attempt`` starts over.
+Not durable: a crash loses everything here. The write-ahead log makes messages
+survive, and recovery rebuilds queues with ``put``. In-flight state is
+deliberately not saved, so after a restart every unacked message is ready
+again; ``attempt`` comes back from the log's DELIVERED records.
 
 Size limits are not enforced yet; they come with producer backpressure.
 

@@ -11,7 +11,7 @@ known queue names, which a crash loses and start-up recovery rebuilds from the
 write-ahead log through ``restore``.
 
 Names are not validated here: ``protocol.py`` checks them when a command is
-decoded, and storage checks them again before using one as a file name.
+decoded.
 """
 
 from __future__ import annotations

@@ -1,14 +1,37 @@
-"""Command-line entry point: ``pybroker serve``."""
+"""Command-line entry point: ``pybroker serve``.
+
+Start-up order matters: lock the data directory, recover the log, put the
+recovered messages back on their queues, and only then start listening. A
+client can never see a half-recovered broker.
+
+Exit codes: 0 after a clean stop, 1 if the write-ahead log failed while
+running, 2 if the broker refused to start (corrupt log, directory in use).
+"""
 
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+import asyncio
+import logging
+import os
+import signal
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import get_args
 
 from pybroker import __version__
-from pybroker.config import BrokerConfig
+from pybroker.broker import Broker
+from pybroker.config import BrokerConfig, FsyncPolicy
+from pybroker.server import Server
+from pybroker.storage import CorruptLogError, DataDirectoryLockedError, open_log
+
+logger = logging.getLogger(__name__)
 
 _DEFAULTS = BrokerConfig()
+
+EXIT_OK = 0
+EXIT_LOG_FAILED = 1
+EXIT_REFUSED = 2
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -19,11 +42,80 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"pybroker {__version__}")
     subcommands = parser.add_subparsers(dest="command")
 
-    serve = subcommands.add_parser("serve", help="start the broker")
-    serve.add_argument("--host", default=_DEFAULTS.host)
-    serve.add_argument("--port", type=int, default=_DEFAULTS.port)
-    serve.add_argument("--data-dir", default=str(_DEFAULTS.data_dir))
+    serve_parser = subcommands.add_parser("serve", help="start the broker")
+    serve_parser.add_argument("--host", default=_DEFAULTS.host)
+    serve_parser.add_argument("--port", type=int, default=_DEFAULTS.port)
+    serve_parser.add_argument("--data-dir", default=str(_DEFAULTS.data_dir))
+    serve_parser.add_argument(
+        "--fsync",
+        choices=get_args(FsyncPolicy),
+        default=_DEFAULTS.fsync,
+        help="when a write counts as safe; see docs/architecture.md (default: %(default)s)",
+    )
+    serve_parser.add_argument(
+        "--fsync-interval",
+        type=float,
+        default=_DEFAULTS.fsync_interval_seconds,
+        help="seconds between fsyncs with --fsync batch (default: %(default)s)",
+    )
     return parser
+
+
+async def serve(
+    config: BrokerConfig,
+    *,
+    stop: asyncio.Event | None = None,
+    on_ready: Callable[[int], None] | None = None,
+    fsync: Callable[[int], None] = os.fsync,
+) -> int:
+    """Run a broker until ``stop`` is set, the process is told to stop, or the log fails.
+
+    ``on_ready`` gets the port once clients can connect. Returns an exit code.
+    """
+    try:
+        log, recovery = await open_log(config, fsync=fsync)
+    except DataDirectoryLockedError as exc:
+        logger.error("refusing to start: %s", exc)
+        return EXIT_REFUSED
+    except CorruptLogError as exc:
+        logger.critical(
+            "refusing to start: the write-ahead log is damaged (%s). Nothing was changed; "
+            "skipping the damage could lose messages that producers were told are safe.",
+            exc,
+        )
+        return EXIT_REFUSED
+    try:
+        broker = Broker(config, log)
+        broker.restore(recovery.messages)
+        server = Server(config, broker)
+        await server.start()
+        try:
+            if on_ready is not None:
+                on_ready(server.port)
+            await _until_stopped(stop or asyncio.Event(), log.broken)
+        finally:
+            await server.close()
+    finally:
+        await log.close()
+    if log.broken.is_set():
+        logger.critical("stopped because the write-ahead log failed")
+        return EXIT_LOG_FAILED
+    logger.info("stopped cleanly")
+    return EXIT_OK
+
+
+async def _until_stopped(stop: asyncio.Event, broken: asyncio.Event) -> None:
+    loop = asyncio.get_running_loop()
+    try:
+        loop.add_signal_handler(signal.SIGTERM, stop.set)
+    except (NotImplementedError, AttributeError):
+        pass  # Windows: no SIGTERM handlers; Ctrl+C still works through asyncio.run
+    waits = [asyncio.create_task(stop.wait()), asyncio.create_task(broken.wait())]
+    try:
+        await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for task in waits:
+            task.cancel()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -31,10 +123,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "serve":
-        # ADR 0007: without the write-ahead log, an OK for PUBLISH would not mean
-        # the message is safe, so no runnable broker is offered until it exists.
-        print("pybroker serve is disabled until the write-ahead log exists (ADR 0007).")
-        return 1
+        logging.basicConfig(
+            level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+        )
+        config = BrokerConfig(
+            host=args.host,
+            port=args.port,
+            data_dir=Path(args.data_dir),
+            fsync=args.fsync,
+            fsync_interval_seconds=args.fsync_interval,
+        )
+        try:
+            return asyncio.run(serve(config))
+        except KeyboardInterrupt:
+            # asyncio.run has cancelled serve(), whose finally blocks closed the
+            # server and flushed the log before this was raised.
+            return EXIT_OK
 
     parser.print_help()
     return 0

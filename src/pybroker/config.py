@@ -25,6 +25,11 @@ class BrokerConfig:
     port: int = 5555  # use 0 in tests to let the OS pick a free port
     data_dir: Path = Path("data")
     fsync: FsyncPolicy = "always"
+    # With fsync="batch": the longest a write waits before an fsync makes it durable.
+    fsync_interval_seconds: float = 0.005
+    # A log segment is sealed and a new one started once it reaches about this size.
+    # Compaction works on sealed segments, so smaller means it can start sooner.
+    segment_bytes: int = 64 * 1024 * 1024
     ack_timeout_seconds: float = 30.0
     max_delivery_attempts: int = 5
     # Largest frame body the broker will read. Checked before the body is read, so a

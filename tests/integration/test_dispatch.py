@@ -13,11 +13,12 @@ from pybroker.broker import Broker
 from pybroker.config import BrokerConfig
 from pybroker.protocol import Ack, Deliver, Err, Ok, Publish, Subscribe
 from pybroker.server import Server
+from pybroker.storage import WriteAheadLog
 
 
 @pytest.fixture
-async def server(config: BrokerConfig) -> AsyncIterator[Server]:
-    server = Server(config, Broker(replace(config, max_queues=2)))
+async def server(config: BrokerConfig, log: WriteAheadLog) -> AsyncIterator[Server]:
+    server = Server(config, Broker(replace(config, max_queues=2), log))
     await server.start()
     yield server
     async with asyncio.timeout(TIMEOUT):

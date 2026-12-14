@@ -142,9 +142,10 @@ MAX_RID = 2**63 - 1
 MAX_PREFETCH = 65_535
 MAX_NAME_LENGTH = 255
 
-# Queue names and message ids. Queue names may become file names in the
-# write-ahead log, so only a safe character set is allowed, and names made only
-# of dots ("." and "..") are refused because they mean "this/parent directory".
+# Queue names and message ids. Queue names may one day become file names (today
+# one log serves all queues, ADR 0009), so only a safe character set is allowed,
+# and names made only of dots ("." and "..") are refused because they mean
+# "this/parent directory".
 _NAME_RE = re.compile(rf"[A-Za-z0-9._-]{{1,{MAX_NAME_LENGTH}}}")
 
 # Any value JSON can represent. A message body can be any of these.
