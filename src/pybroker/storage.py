@@ -5,7 +5,11 @@ Responsibility:
       each with checksums, in numbered segment files (ADR 0009).
     - fsync according to ``BrokerConfig.fsync``.
     - Recovery: replay the log at start-up to rebuild the queues; cut off a torn
-      last record, refuse to start on corruption anywhere else.
+      last record, refuse to start on corruption anywhere else; finish the
+      clean-up of a compaction the broker died in (ADR 0010).
+
+Compaction itself is in ``compaction.py``; this module only knows how its
+output is named and how to recover from it.
 
 Knows nothing about the network. Tested on its own with a temp directory.
 

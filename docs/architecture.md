@@ -1,8 +1,8 @@
 # Architecture
 
 Status: **in progress.** The wire protocol, the network server, the router, the queues, the
-dispatcher, the write-ahead log and the client library are built, and `pybroker serve` runs a
-durable broker. Compaction, retries and backpressure are next. Update this file as each piece
+dispatcher, the write-ahead log with compaction and the client library are built, and
+`pybroker serve` runs a durable broker. Retries and backpressure are next. Update this file as each piece
 lands, and record any changed decision as an ADR in `docs/decisions/`.
 
 ## Components
@@ -14,7 +14,7 @@ lands, and record any changed decision as an ADR in `docs/decisions/`.
 | Protocol | Frames and encodes commands | server |
 | Router | Chooses the queue for a message | server, queues |
 | Queues | Hold waiting and in-flight messages | router, storage, dispatcher |
-| Storage | Write-ahead log, recovery (later: compaction) | command handler, `serve` |
+| Storage | Write-ahead log, recovery, compaction | command handler, `serve` |
 | Dispatcher | Delivers, tracks acks (later: retries, dead letters) | queues, server |
 | Client library | What applications import: publish, subscribe, ack | the broker, over the network |
 
@@ -220,8 +220,9 @@ to a log before it is acknowledged, and start-up replays the log to rebuild the 
 ```
 data/
   LOCK                          held by the running broker
-  wal/00000000000000000001.seg  sealed: full, fsynced, never written again
-  wal/00000000000000000002.seg  active: appended to
+  wal/00000000000000000001-00000000000000000006.seg  compacted: what is still live from 1 to 6
+  wal/00000000000000000007.seg  sealed: full, fsynced, never written again
+  wal/00000000000000000008.seg  active: appended to
 ```
 
 One log serves every queue, split into segments of about `segment_bytes`. A new segment starts
@@ -282,11 +283,53 @@ fsync policy keeps after a power cut.
 
 Known gaps:
 
-- **The log grows forever.** Compaction is the next feature.
+- **Compaction rewrites every live message each time** (see below).
 - **No repair tool** for a corrupt log.
 - **Recovery reads each segment whole** into memory (tens of MiB at most).
 - **Under `always`, one producer's rate is bounded by fsync latency**, because each connection has
   one command in flight. Many producers share fsyncs.
+
+### Compaction
+
+Built in `src/pybroker/compaction.py`; the decisions are in
+[ADR 0010](decisions/0010-log-compaction.md). Without it the log grows forever, even when every
+queue is empty.
+
+Once `compact_after_segments` (default 4) files are sealed, a `Compactor` rewrites all of them,
+in a worker thread, into one file holding only what is still live: each `ADD` with no `ACK` in
+those files, in log order, followed by its `DELIVERED` records so attempt counts survive. Every
+`ACK` is dropped with the `ADD` it cancels. The active segment is never touched, so publishes
+carry on while it runs.
+
+An `ADD` is dropped only if its `ACK` is in one of the sealed files being compacted, which are
+already fsynced. Compaction never looks at the queues in memory: an `ADD` can be on disk while
+its publish is still waiting for the fsync and not yet queued, and dropping it would lose a
+message whose `OK` is about to go out.
+
+| Step | A crash after it leaves | Recovery |
+|---|---|---|
+| 1. Write `A-K.seg.tmp`, fsync it | A whole or torn `.tmp` file, inputs untouched | Deletes the `.tmp`; the inputs are the log |
+| 2. Rename to `A-K.seg`, fsync the directory: **the commit** | Output and all inputs | The output's range covers the inputs, so they are deleted |
+| 3. Delete the inputs, fsync the directory | Output and some inputs | Same |
+
+A compaction that fails (a full disk, say) is logged and tried again at the next seal: before
+the commit the inputs are untouched, after it recovery finishes the clean-up.
+
+| Choice | Why | Cost |
+|---|---|---|
+| Only sealed files | They are never written again, so no lock with the writer is needed | An `ACK` in the active segment keeps its `ADD` until the next compaction |
+| Liveness from the files, not memory | No race with a publish whose `ADD` is on disk but not yet queued | Acked messages linger one compaction longer |
+| Output named for its range (`A-K.seg`) | After a crash, the names alone say which files are obsolete | Recovery must check ranges for overlaps |
+| Rename as the commit point | `os.replace` is atomic on POSIX and Windows | The directory must be fsynced too (not possible on Windows, where NTFS journals it) |
+| Rewrite everything sealed | Simple; one output file | Write amplification with a large backlog |
+
+**If the broker crashes** during compaction, the table above says what recovery does.
+`tests/crash/test_crash_compaction.py` kills the broker at each step (failpoints
+`compact.torn_temporary`, `compact.before_commit`, `compact.after_commit`,
+`compact.while_deleting`) while a workload publishes and acks, and checks that every message that
+got an `OK` and was not acked is still there and no acked message came back.
+`tests/test_compaction.py` checks that compacting never changes what recovery returns, for random
+histories.
 
 ## Client library
 
@@ -448,5 +491,4 @@ The benchmark numbers in the README must always state which policy was used.
 - De-duplication window for producer-supplied message ids. The protocol already accepts an
   optional `id` on `PUBLISH` ([ADR 0002](decisions/0002-wire-protocol-v1.md)); the broker does
   not use it yet.
-- When compaction runs.
 - Whether consumers pull or the broker pushes (draft assumes push with a prefetch limit).
