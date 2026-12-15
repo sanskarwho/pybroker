@@ -45,8 +45,8 @@ Core
 Reliability
 - [x] Write-ahead log with checksums and crash recovery
 - [x] Log compaction
-- [ ] Ack timeouts, retries with backoff, dead-letter queue
-- [ ] Prefetch limits and backpressure
+- [x] Ack timeouts, retries with backoff, dead-letter queue
+- [x] Prefetch limits and backpressure
 
 Extras
 - [ ] Topic routing and consumer groups
