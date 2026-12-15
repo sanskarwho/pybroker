@@ -16,6 +16,7 @@ from pybroker.storage import (
     AddRecord,
     CorruptLogError,
     DeliveredRecord,
+    MoveRecord,
     Record,
     encode_record,
     parse_segment,
@@ -24,6 +25,7 @@ from pybroker.storage import (
 ADD = AddRecord("m1", "emails", {"to": "asha", "tags": ["a", "ü"], "n": None})
 ACK = AckRecord("m1")
 DELIVERED = DeliveredRecord("m1")
+MOVE = MoveRecord("m1", "emails.dlq")
 
 
 def segment(*records: Record) -> bytes:
@@ -31,8 +33,8 @@ def segment(*records: Record) -> bytes:
 
 
 def test_records_round_trip() -> None:
-    contents = parse_segment(segment(ADD, DELIVERED, ACK), name="s", last=False)
-    assert contents.records == [ADD, DELIVERED, ACK]
+    contents = parse_segment(segment(ADD, DELIVERED, MOVE, ACK), name="s", last=False)
+    assert contents.records == [ADD, DELIVERED, MOVE, ACK]
     assert contents.torn_bytes == 0
 
 
@@ -87,6 +89,7 @@ def test_a_torn_segment_header_counts_as_empty() -> None:
             st.builds(AddRecord, st.text(min_size=1), st.text(min_size=1), st.text()),
             st.builds(AckRecord, st.text(min_size=1)),
             st.builds(DeliveredRecord, st.text(min_size=1)),
+            st.builds(MoveRecord, st.text(min_size=1), st.text(min_size=1)),
         ),
         max_size=6,
     ),

@@ -18,6 +18,7 @@ from pybroker.storage import (
     CorruptLogError,
     DataDirectoryLockedError,
     DeliveredRecord,
+    MoveRecord,
     Record,
     encode_record,
     open_log,
@@ -60,6 +61,21 @@ def test_deliveries_become_attempt_counts(tmp_path: Path) -> None:
     write_segment(tmp_path, 2, DeliveredRecord("m1"), DeliveredRecord("m2"))
     recovery = recover(tmp_path)
     assert recovery.messages == [message(1, attempt=2), message(2, attempt=1)]
+
+
+def test_a_moved_message_is_only_on_its_new_queue(tmp_path: Path) -> None:
+    write_segment(tmp_path, 1, add(1), DeliveredRecord("m1"), add(2, "q.dlq"), add(3))
+    write_segment(tmp_path, 2, MoveRecord("m1", "q.dlq"), DeliveredRecord("m1"))
+    assert recover(tmp_path).messages == [
+        message(2, "q.dlq"),
+        message(3),
+        message(1, "q.dlq", attempt=1),  # at the back, and counted afresh
+    ]
+
+
+def test_a_move_of_an_unknown_message_is_ignored(tmp_path: Path) -> None:
+    write_segment(tmp_path, 1, MoveRecord("gone", "q.dlq"), add(1))
+    assert recover(tmp_path).messages == [message(1)]
 
 
 def test_an_ack_without_its_add_is_ignored(tmp_path: Path) -> None:

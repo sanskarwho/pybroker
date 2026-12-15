@@ -14,7 +14,7 @@ from pybroker.storage import WriteAheadLog, open_log
 @pytest.fixture
 def config(tmp_path: Path) -> BrokerConfig:
     """A config that is safe for tests: free port, private data directory."""
-    return BrokerConfig(port=0, data_dir=tmp_path / "data")
+    return BrokerConfig(port=0, data_dir=tmp_path / "data", retry_base_seconds=0)
 
 
 @pytest.fixture

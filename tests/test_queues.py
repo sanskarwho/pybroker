@@ -61,6 +61,28 @@ def test_requeue_puts_the_message_at_the_front() -> None:
     assert (again.id, again.attempt) == ("a", 2)
 
 
+def test_a_delayed_message_waits_until_released() -> None:
+    queue = MessageQueue("q")
+    queue.put(Message(id="a", queue="q", body=None))
+    queue.put(Message(id="b", queue="q", body=None))
+    queue.take()
+    queue.delay("a")
+    assert (queue.ready_count, queue.in_flight_count, queue.delayed_count) == (1, 0, 1)
+    assert len(queue) == 2
+    with pytest.raises(ValueError):
+        queue.put(Message(id="a", queue="q", body=None))
+    queue.release("a")
+    again = queue.take()
+    assert again is not None and (again.id, again.attempt) == ("a", 2)
+
+
+def test_an_undelivered_message_gets_its_attempt_back() -> None:
+    queue = MessageQueue("q")
+    queue.put(Message(id="a", queue="q", body=None))
+    queue.take()
+    assert queue.requeue("a", undelivered=True).attempt == 0
+
+
 def test_last_requeued_is_taken_first() -> None:
     queue = _queue_with("a", "b")
     queue.take()

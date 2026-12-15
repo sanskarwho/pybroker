@@ -2,7 +2,8 @@
 
 Responsibility:
     - Rewrite the sealed segment files into one file that holds only what is
-      still live: each ADD with no ACK, followed by its DELIVERED records.
+      still live: each ADD with no ACK, followed by its DELIVERED records. A moved
+      message is written as an ADD on the queue it moved to.
     - Make the switch atomic, so a crash at any step loses nothing.
     - Run in a worker thread when enough segments are sealed, never blocking
       publishes (ADR 0010).

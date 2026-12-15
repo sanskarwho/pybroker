@@ -21,6 +21,7 @@ from pybroker.storage import (
     AddRecord,
     CorruptLogError,
     DeliveredRecord,
+    MoveRecord,
     Record,
     SegmentFile,
     WriteAheadLog,
@@ -165,16 +166,18 @@ def test_overlapping_ranges_are_corruption(tmp_path: Path) -> None:
 
 @st.composite
 def histories(draw: st.DrawFn) -> list[list[Record]]:
-    """Valid histories: ACK and DELIVERED only for messages added before."""
+    """Valid histories: ACK, DELIVERED and MOVE only for messages added before."""
     records: list[Record] = []
     live: list[str] = []
     for n in range(draw(st.integers(0, 30))):
-        kind = draw(st.sampled_from(["add", "deliver", "ack"]))
+        kind = draw(st.sampled_from(["add", "deliver", "ack", "move"]))
         if kind == "add" or not live:
             records.append(AddRecord(f"m{n}", draw(st.sampled_from(["a", "b"])), n))
             live.append(f"m{n}")
         elif kind == "deliver":
             records.append(DeliveredRecord(draw(st.sampled_from(live))))
+        elif kind == "move":
+            records.append(MoveRecord(draw(st.sampled_from(live)), "dlq"))
         else:
             message_id = draw(st.sampled_from(live))
             live.remove(message_id)
