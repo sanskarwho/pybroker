@@ -332,6 +332,15 @@ def _parse_finite_float(text: str) -> float:
     return value
 
 
+def _reject_lone_surrogates(value: Any) -> None:
+    # JSON can spell half of a UTF-16 pair ("\\ud800"), which is no character and has no
+    # UTF-8 form. Let in, it would fail later, when the message is logged or delivered.
+    try:
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ProtocolError("BAD_JSON", "a string holds half of a surrogate pair") from exc
+
+
 def _loads(body: bytes) -> dict[str, Any]:
     """Parse a frame body into a JSON object, or raise a non-fatal ProtocolError."""
     try:
@@ -349,6 +358,8 @@ def _loads(body: bytes) -> dict[str, Any]:
         # ValueError covers syntax errors and over-long integers; RecursionError
         # covers deeply nested input such as [[[[...]]]].
         raise ProtocolError("BAD_JSON", f"body is not valid JSON: {exc}") from exc
+    if "\\" in text:  # only an escape can produce one
+        _reject_lone_surrogates(value)
     if not isinstance(value, dict):
         raise ProtocolError("BAD_JSON", "body must be a JSON object")
     return value

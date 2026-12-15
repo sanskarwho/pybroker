@@ -406,3 +406,16 @@ def test_bad_reply_is_rejected(body: bytes, code: str) -> None:
     with pytest.raises(ProtocolError) as info:
         decode_reply(body)
     assert info.value.code == code
+
+
+@pytest.mark.parametrize("body", [r'"\ud800"', r'{"\udfff": 1}', r'["ok", "\ud83d x"]'])
+def test_half_a_surrogate_pair_is_refused(body: str) -> None:
+    frame = f'{{"cmd":"PUBLISH","rid":1,"queue":"q","body":{body}}}'
+    with pytest.raises(ProtocolError, match="surrogate") as caught:
+        decode_command(frame.encode())
+    assert (caught.value.code, caught.value.fatal) == ("BAD_JSON", False)
+
+
+def test_a_whole_surrogate_pair_is_a_character() -> None:
+    command = decode_command(rb'{"cmd":"PUBLISH","rid":1,"queue":"q","body":"\ud83d\ude00"}')
+    assert isinstance(command, Publish) and command.body == "\U0001f600"

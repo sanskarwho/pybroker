@@ -129,6 +129,7 @@ Decoding is strict. A message that breaks any of these rules is rejected:
   `{"queue":"a","queue":"b"}` could mean different things to different components.
 - No `NaN`, `Infinity` or numbers too large to be a finite float (for example `1e999`). Python's
   `json` module accepts these by default; standard JSON does not.
+- No string holding half of a surrogate pair (`"\ud800"`): it is no character and has no UTF-8 form.
 - Every required field is present and there are no unknown fields, so a typo like `"requeu"`
   is an error instead of being silently ignored.
 - Integers must be real integers: `1.0` and `true` are refused where an integer is expected.
