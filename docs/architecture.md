@@ -41,8 +41,15 @@ a `CommandHandler`, which has two methods:
 The server stores nothing, so a broker crash loses nothing here: clients see their connections
 drop, and treat any command without a reply as unknown.
 
-Known gaps: there is no limit on the number of connections and no idle timeout, so a client that
-sends half a frame and stalls keeps its connection open.
+### Security
+
+Decided in [ADR 0016](decisions/0016-tls-and-a-shared-token.md), with the helpers in
+`src/pybroker/security.py`. With a certificate, asyncio wraps the port in TLS and nothing else changes. With
+a token, `HELLO` must carry it. A client that has not been let in yet has 10 seconds and 16 KiB per frame,
+and no command of its reaches the command handler.
+
+Known gap: once let in, a client may stay silent or stall in the middle of a frame for ever. The number of
+connections is limited, so this cannot grow without end.
 
 ## Router
 
@@ -327,7 +334,7 @@ while True:
 broker comes back full. It never drops a stored message to get under a limit.
 
 Known gaps: the byte limit counts JSON, and nested bodies use several times that in memory (measured
-in ADR 0012); a dead-letter queue nobody reads uses up the limit; connections are not limited.
+in ADR 0012); a dead-letter queue nobody reads uses up the limit.
 
 ## Storage: the write-ahead log
 
@@ -551,7 +558,7 @@ Known gaps:
 
 - **No producer de-duplication.** A retried `PUBLISH` can store a message twice. The producer
   `id` on `PUBLISH` is reserved for this and not exposed by the client until the broker uses it.
-- **No sync wrapper, no TLS, no automatic reconnect.**
+- **No sync wrapper, no automatic reconnect.**
 
 ## Life of a message
 
