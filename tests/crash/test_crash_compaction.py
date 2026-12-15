@@ -94,7 +94,8 @@ async def test_a_crash_during_compaction_loses_nothing(
     await died_at_failpoint(broker)
     assert outcome.kept, "the broker died before the workload got going"
 
-    restarted = start_broker(*SMALL_LOG)
+    # Not compacting itself: a .tmp file of its own would look like a leftover.
+    restarted = start_broker("--compact-after", "0")
     await check(restarted, outcome)
     wal = restarted.data_dir / WAL_DIRECTORY
     assert not list(wal.glob("*.tmp")), "recovery left a temporary file behind"
