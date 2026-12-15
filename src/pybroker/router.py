@@ -90,6 +90,16 @@ class Router:
             )
         logger.debug("restored %d queues", len(self._queues) - before)
 
+    def add_internal(self, name: str) -> None:
+        """Register a queue the broker itself needs: a dead-letter queue.
+
+        Ignores the cap, like ``restore``: refusing would leave a failed message
+        with nowhere to go. There is at most one per ordinary queue.
+        """
+        if name not in self._queues:
+            self._queues.add(name)
+            logger.info("created queue %r", name)
+
     def _get_or_create(self, name: str) -> str:
         if name in self._queues:
             return name

@@ -8,8 +8,9 @@ Responsibility:
     - Tell the dispatcher when a connection ends.
     - Write the log records that make it durable (ADR 0009): ADD before a
       message is queued and before its OK; ACK after the dispatcher accepted an
-      ACK or a NACK without requeue, before the OK; DELIVERED (best effort) each
-      time the dispatcher hands a message out.
+      ACK, before the OK; MOVE when a message goes to its dead-letter queue, and
+      before the OK if a NACK without requeue sent it there; DELIVERED (best
+      effort) each time a message is sent.
     - At start-up, put the messages recovered from the log back on their queues.
 
 Any other exception is a bug or a failed log (StorageError) and is left to
@@ -28,6 +29,7 @@ from pybroker.config import BrokerConfig
 from pybroker.dispatcher import Dispatcher
 from pybroker.protocol import Ack, Err, Nack, Ok, Publish, Subscribe
 from pybroker.queues import Message, UnknownMessageError, new_message_id
+from pybroker.retries import RetryPolicy
 from pybroker.router import QueueLimitError, Router
 from pybroker.server import Connection, HandledCommand
 from pybroker.storage import AckRecord, AddRecord, Record
@@ -46,6 +48,14 @@ class Log(Protocol):
         """Record a delivery, best effort. Must not block or raise."""
         ...
 
+    def moved(self, message_id: str, queue: str) -> None:
+        """Record a move to another queue without waiting. Must not block or raise."""
+        ...
+
+    async def flush(self) -> None:
+        """Return once everything recorded so far is durable."""
+        ...
+
 
 class Broker:
     """The CommandHandler the server runs with: router, dispatcher and log."""
@@ -53,7 +63,11 @@ class Broker:
     def __init__(self, config: BrokerConfig, log: Log) -> None:
         self.router = Router(config.max_queues)
         self._log = log
-        self.dispatcher = Dispatcher(on_deliver=lambda message: log.delivered(message.id))
+        self.dispatcher = Dispatcher(
+            RetryPolicy.from_config(config),
+            on_deliver=lambda message: log.delivered(message.id),
+            on_dead_letter=self._dead_lettered,
+        )
 
     def restore(self, messages: Iterable[Message]) -> None:
         """Put messages recovered from the log back, before the server starts."""
@@ -71,6 +85,12 @@ class Broker:
 
     async def disconnected(self, connection: Connection) -> None:
         await self.dispatcher.disconnect(connection)
+
+    def _dead_lettered(self, message: Message) -> None:
+        """``message`` is about to join its dead-letter queue, ``message.queue``."""
+        self.router.add_internal(message.queue)
+        _failpoints.crash_at("dead_letter.before_record")
+        self._log.moved(message.id, message.queue)
 
     async def _carry_out(self, connection: Connection, command: HandledCommand) -> Ok:
         if isinstance(command, Publish):
@@ -100,8 +120,11 @@ class Broker:
             _failpoints.crash_at("ack.after_record")
             return Ok(rid=command.rid)
         if isinstance(command, Nack):
-            self.dispatcher.nack(connection, command.id, command.requeue)
-            if not command.requeue:
+            kept = self.dispatcher.nack(connection, command.id, command.requeue)
+            if kept is None:  # rejected from a dead-letter queue: gone for good
                 await self._log.write(AckRecord(command.id))
+            elif not command.requeue:
+                await self._log.flush()  # the MOVE record, already appended
+                _failpoints.crash_at("dead_letter.after_record")
             return Ok(rid=command.rid)
         assert_never(command)

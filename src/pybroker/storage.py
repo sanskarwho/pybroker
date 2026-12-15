@@ -1,7 +1,7 @@
 """Storage: makes messages survive crashes and restarts.
 
 Responsibility:
-    - Append-only write-ahead log: one record per event (ADD, ACK, DELIVERED),
+    - Append-only write-ahead log: one record per event (ADD, ACK, DELIVERED, MOVE),
       each with checksums, in numbered segment files (ADR 0009).
     - fsync according to ``BrokerConfig.fsync``.
     - Recovery: replay the log at start-up to rebuild the queues; cut off a torn
@@ -17,7 +17,7 @@ Record layout (all integers big-endian)::
 
     offset  size
          0     4  payload length
-         4     1  record type (1 ADD, 2 ACK, 3 DELIVERED)
+         4     1  record type (1 ADD, 2 ACK, 3 DELIVERED, 4 MOVE)
          5     4  CRC32 of bytes 0-4: can the length and type be trusted?
          9     4  CRC32 of the payload: can the data be trusted?
         13     n  payload: compact UTF-8 JSON
@@ -28,7 +28,7 @@ Why a bad record in the middle cannot be a torn write: payloads are JSON as
 written by ``json.dumps``, which never emits a raw byte below 0x20 (control
 characters are escaped). A valid header starts with a length below
 ``MAX_RECORD_BYTES``, so its first byte is 0x00-0x03 and its type byte is
-0x01-0x03. So no valid record can be found inside a payload, and finding one
+0x01-0x04. So no valid record can be found inside a payload, and finding one
 after a bad record means real records follow it: the damage is not at the end.
 """
 
@@ -45,7 +45,7 @@ import time
 import zlib
 from collections import deque
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from pathlib import Path
 from typing import TypeAlias
@@ -88,6 +88,7 @@ class RecordType(IntEnum):
     ADD = 1
     ACK = 2
     DELIVERED = 3
+    MOVE = 4
 
 
 @dataclass(frozen=True)
@@ -113,7 +114,19 @@ class DeliveredRecord:
     message_id: str
 
 
-Record: TypeAlias = AddRecord | AckRecord | DeliveredRecord
+@dataclass(frozen=True)
+class MoveRecord:
+    """The message now belongs to ``queue`` (a dead-letter queue), with no deliveries yet.
+
+    One record, not an ADD and an ACK, so a crash cannot leave the message on
+    both queues or on neither (ADR 0011).
+    """
+
+    message_id: str
+    queue: str
+
+
+Record: TypeAlias = AddRecord | AckRecord | DeliveredRecord | MoveRecord
 
 
 # --- encoding ---------------------------------------------------------------------
@@ -133,6 +146,9 @@ def encode_record(record: Record) -> bytes:
     elif isinstance(record, AckRecord):
         kind = RecordType.ACK
         payload = _dumps({"id": record.message_id})
+    elif isinstance(record, MoveRecord):
+        kind = RecordType.MOVE
+        payload = _dumps({"id": record.message_id, "queue": record.queue})
     else:
         kind = RecordType.DELIVERED
         payload = _dumps({"id": record.message_id})
@@ -151,6 +167,10 @@ def _decode_payload(kind: int, payload: bytes) -> Record:
         if set(value) != {"id", "queue", "body"} or not isinstance(value["queue"], str):
             raise ValueError("bad ADD payload")
         return AddRecord(value["id"], value["queue"], value["body"])
+    if kind == RecordType.MOVE:
+        if set(value) != {"id", "queue"} or not isinstance(value["queue"], str):
+            raise ValueError("bad MOVE payload")
+        return MoveRecord(value["id"], value["queue"])
     if set(value) != {"id"}:
         raise ValueError("unexpected fields")
     if kind == RecordType.ACK:
@@ -392,6 +412,22 @@ class WriteAheadLog:
         """
         if self._error is None and not self._closing:
             self.append(DeliveredRecord(message_id))
+
+    def moved(self, message_id: str, queue: str) -> None:
+        """Record a move to another queue without waiting. Never raises.
+
+        If a crash loses it, the message is still on its old queue with its
+        attempts used up, and the next start moves it again. ``flush`` waits.
+        """
+        if self._error is None and not self._closing:
+            self.append(MoveRecord(message_id, queue))
+
+    async def flush(self) -> None:
+        """Return once everything recorded so far is durable."""
+        if self._error is not None or self._closing:
+            # ``moved`` may have dropped a record, so nothing can be promised.
+            raise StorageError(str(self._error or "the write-ahead log is closed"))
+        await self.wait(self._appended)
 
     async def close(self) -> None:
         """Write and fsync everything appended so far, then close the file."""
@@ -681,6 +717,12 @@ class LogState:
                 # Its ADD was compacted away, or it was acked twice.
                 logger.debug("ACK for unknown message %s", record.message_id)
             self.deliveries.pop(record.message_id, None)
+        elif isinstance(record, MoveRecord):
+            moved = self.live.pop(record.message_id, None)
+            if moved is not None:
+                # Re-inserted at the end: it joined the back of its new queue.
+                self.live[record.message_id] = replace(moved, queue=record.queue)
+                self.deliveries.pop(record.message_id, None)
         elif record.message_id in self.live:
             self.deliveries[record.message_id] = self.deliveries.get(record.message_id, 0) + 1
 

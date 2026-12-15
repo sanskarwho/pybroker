@@ -196,7 +196,7 @@ async def test_replies_are_matched_while_deliveries_arrive_in_between(connect: C
     assert {m.id: m.body for m in messages} == {i: n for n, i in enumerate(ids)}
 
 
-async def test_nack_with_requeue_redelivers_and_without_drops(
+async def test_nack_with_requeue_redelivers_and_without_dead_letters(
     connect: Connect, broker: tuple[Server, Broker]
 ) -> None:
     client = await connect()
@@ -208,6 +208,27 @@ async def test_nack_with_requeue_redelivers_and_without_drops(
     assert (again.id, again.attempt) == (first.id, 2)
     assert await again.nack(requeue=False) is True
     assert (queued(broker, "q"), in_flight(broker, "q")) == (0, 0)
+    (dead,) = await receive(await client.subscribe("q.dlq"), 1)
+    assert (dead.id, dead.body, dead.attempt) == (first.id, "x", 1)
+    assert await dead.ack() is True
+
+
+async def test_a_late_ack_returns_false_and_the_message_is_retried(
+    config: BrokerConfig, log: WriteAheadLog
+) -> None:
+    config = replace(config, ack_timeout_seconds=0.1, max_delivery_attempts=1)
+    server = Server(config, Broker(config, log))
+    await server.start()
+    async with await Client.connect("127.0.0.1", server.port) as client:
+        await client.publish("q", "slow work")
+        (message,) = await receive(await client.subscribe("q"), 1)
+        # One attempt allowed, so the timeout sends it to the dead-letter queue.
+        (dead,) = await receive(await client.subscribe("q.dlq"), 1)
+        assert dead.id == message.id
+        assert await dead.ack() is True
+        assert await message.ack() is False  # too late, and the connection still works
+        await client.publish("q", "next")
+    await server.close()
 
 
 async def test_settling_a_message_twice_is_refused_locally(connect: Connect) -> None:

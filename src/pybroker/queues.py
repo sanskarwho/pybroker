@@ -3,10 +3,12 @@
 Responsibility:
     - First-in, first-out line of messages that are ready for delivery.
     - Track in-flight messages (handed to a consumer, not yet acknowledged).
-    - Put a message back at the front when it is requeued (nack, disconnect, timeout).
+    - Put a message back at the front when it is requeued (nack, disconnect, timeout),
+      at once or after a retry delay.
 
-Every message is in exactly one place: the ready line, the in-flight table, or
-gone (acked). The queue only moves messages between these places; the dispatcher
+Every message is in exactly one place: the ready line, the in-flight table, the
+delayed table (waiting for its retry), or gone (acked, or moved to another
+queue). The queue only moves messages between these places; the dispatcher
 decides when. It knows nothing about connections or time, so it is tested alone.
 
 Not durable: a crash loses everything here. The write-ahead log makes messages
@@ -79,6 +81,7 @@ class MessageQueue:
         self._ready: deque[Message] = deque()
         self._ready_ids: set[str] = set()
         self._in_flight: dict[str, Message] = {}
+        self._delayed: dict[str, Message] = {}
 
     @property
     def ready_count(self) -> int:
@@ -88,9 +91,14 @@ class MessageQueue:
     def in_flight_count(self) -> int:
         return len(self._in_flight)
 
+    @property
+    def delayed_count(self) -> int:
+        """Messages waiting for their retry delay to pass."""
+        return len(self._delayed)
+
     def __len__(self) -> int:
-        """Messages not yet acked: ready plus in flight."""
-        return len(self._ready) + len(self._in_flight)
+        """Messages not yet acked: ready, in flight and delayed."""
+        return len(self._ready) + len(self._in_flight) + len(self._delayed)
 
     def put(self, message: Message) -> None:
         """Add ``message`` to the back of the line.
@@ -100,7 +108,11 @@ class MessageQueue:
         """
         if message.queue != self.name:
             raise ValueError(f"message for queue {message.queue!r} put on {self.name!r}")
-        if message.id in self._ready_ids or message.id in self._in_flight:
+        if (
+            message.id in self._ready_ids
+            or message.id in self._in_flight
+            or message.id in self._delayed
+        ):
             raise ValueError(f"message {message.id!r} is already on queue {self.name!r}")
         self._ready.append(message)
         self._ready_ids.add(message.id)
@@ -122,13 +134,29 @@ class MessageQueue:
         """Forget an in-flight message for good and return it."""
         return self._pop_in_flight(message_id)
 
-    def requeue(self, message_id: str) -> Message:
+    def requeue(self, message_id: str, *, undelivered: bool = False) -> Message:
         """Move an in-flight message back to the front of the line and return it.
 
         Front, not back, to stay close to the original order. If several are
-        requeued, the last one requeued is taken first.
+        requeued, the last one requeued is taken first. ``undelivered`` means it
+        was handed out but never sent, so that attempt is not counted.
         """
         message = self._pop_in_flight(message_id)
+        if undelivered:
+            message = replace(message, attempt=message.attempt - 1)
+        return self._put_front(message)
+
+    def delay(self, message_id: str) -> Message:
+        """Set an in-flight message aside until ``release``. The caller keeps the time."""
+        message = self._pop_in_flight(message_id)
+        self._delayed[message.id] = message
+        return message
+
+    def release(self, message_id: str) -> Message:
+        """A delayed message may be delivered again: move it to the front of the line."""
+        return self._put_front(self._delayed.pop(message_id))
+
+    def _put_front(self, message: Message) -> Message:
         self._ready.appendleft(message)
         self._ready_ids.add(message.id)
         return message

@@ -2,6 +2,8 @@
 
 - Status: Accepted
 - Date: 2026-12-12
+- Extended by: [ADR 0011](0011-retries-and-dead-letters.md) (rejected messages now go to a
+  dead-letter queue)
 
 ## Context
 

@@ -2,7 +2,8 @@
 
 Status: **in progress.** The wire protocol, the network server, the router, the queues, the
 dispatcher, the write-ahead log with compaction and the client library are built, and
-`pybroker serve` runs a durable broker. Retries and backpressure are next. Update this file as each piece
+`pybroker serve` runs a durable broker that retries and dead-letters failed messages.
+Backpressure is next. Update this file as each piece
 lands, and record any changed decision as an ADR in `docs/decisions/`.
 
 ## Components
@@ -15,7 +16,7 @@ lands, and record any changed decision as an ADR in `docs/decisions/`.
 | Router | Chooses the queue for a message | server, queues |
 | Queues | Hold waiting and in-flight messages | router, storage, dispatcher |
 | Storage | Write-ahead log, recovery, compaction | command handler, `serve` |
-| Dispatcher | Delivers, tracks acks (later: retries, dead letters) | queues, server |
+| Dispatcher | Delivers, tracks acks and ack timeouts, retries, dead letters | queues, server |
 | Client library | What applications import: publish, subscribe, ack | the broker, over the network |
 
 ## Network server
@@ -76,17 +77,20 @@ a new name was added but before its message was stored, the producer never saw `
 
 Built in `src/pybroker/queues.py`. One `MessageQueue` per queue name, owned by the dispatcher,
 holding
-each message in exactly one of two places:
+each message in exactly one of three places:
 
 - **ready**: a first-in, first-out line of messages waiting for a consumer.
 - **in flight**: messages handed to a consumer and not yet acked, looked up by id.
+- **delayed**: failed messages waiting for their retry.
 
 | Operation | Moves a message | Used for |
 |---|---|---|
 | `put` | new -> back of ready | `PUBLISH`, and replaying the log at start-up |
 | `take` | front of ready -> in flight, `attempt` + 1 | delivering |
-| `ack` | in flight -> gone | `ACK`, and `NACK` without requeue |
-| `requeue` | in flight -> front of ready | `NACK` with requeue, disconnect, ack timeout |
+| `ack` | in flight -> gone | `ACK`, and leaving for the dead-letter queue |
+| `requeue` | in flight -> front of ready | disconnect |
+| `delay` | in flight -> delayed | `NACK` with requeue, ack timeout |
+| `release` | delayed -> front of ready | the retry delay has passed |
 
 `ack` and `requeue` refuse an id that is not in flight with `UnknownMessageError`, which the
 handler sends as a non-fatal `UNKNOWN_MESSAGE` error. `put` refuses an id the queue already
@@ -122,7 +126,7 @@ with. For each command it calls the router and then the dispatcher:
 | `PUBLISH` | `router.route`, give the message a new id, write `ADD` and wait, `dispatcher.publish` | `OK` with the id |
 | `SUBSCRIBE` | `router.declare`, `dispatcher.subscribe` | `OK` |
 | `ACK` | `dispatcher.ack`, write `ACK` and wait | `OK` |
-| `NACK` | `dispatcher.nack`; without requeue, write `ACK` and wait | `OK` |
+| `NACK` | `dispatcher.nack`; without requeue, wait for the `MOVE` (or `ACK`) record | `OK` |
 
 `QueueLimitError` and `UnknownMessageError` become a non-fatal `ERR` with the command's `rid`.
 Both are raised before anything changes, so "failed" is the whole truth and the connection
@@ -134,10 +138,10 @@ durable before the message is queued, so a consumer never works on a message a c
 erase, and before the `OK`, because that is what the `OK` promises. For `ACK`, the dispatcher
 runs first: it refuses an ack from a connection that does not hold the message, and an `ACK`
 record written for such an ack would delete someone else's message at the next recovery. The
-dispatcher calls back for every message it hands out, and the handler appends a `DELIVERED`
+dispatcher calls back for every message it sends, and the handler appends a `DELIVERED`
 record without waiting.
 
-The handler sees the log through a two-method `Log` protocol (`write`, `delivered`), so its unit
+The handler sees the log through a small `Log` protocol (`write`, `delivered`, `moved`, `flush`), so its unit
 tests use a fake and need no disk.
 
 ## Dispatcher
@@ -160,8 +164,7 @@ holds more than the prefetch.
 
 The rules for acks are in [ADR 0006](decisions/0006-delivery-and-ack-rules.md): an ack from a
 connection that does not hold the message gets `UNKNOWN_MESSAGE`; `NACK` with `requeue: false`
-drops the message with a warning (an `ACK` record is written), since there is no dead-letter
-queue yet; and a second
+moves the message to the dead-letter queue; and a second
 `SUBSCRIBE` to the same queue only changes the prefetch.
 
 When a connection ends, `disconnect` requeues everything it held (newest first, so the oldest
@@ -202,14 +205,48 @@ unacked message is simply ready again, from the log. A consumer that crashes is 
 
 Known gaps:
 
-- **No ack timeout.** A consumer that stays connected but never acks keeps its messages forever.
-  Ack timeouts are layer 2.
-- **A consumer that always requeues loops.** `NACK` with `requeue: true` puts the message straight
-  back, so it bounces between broker and consumer as fast as the network allows. Retries with
-  backoff and a delivery limit fix this.
 - **No order across consumers.** Each consumer sees its messages in queue order; with several
   consumers, or after a requeue, there is no overall order.
 - **No `UNSUBSCRIBE`.** A subscription ends only when its connection does.
+
+### Retries and dead letters
+
+The rules are in `src/pybroker/retries.py` (pure functions) and
+[ADR 0011](decisions/0011-retries-and-dead-letters.md); the dispatcher applies them.
+
+| What happened | Then | On the last attempt |
+|---|---|---|
+| `NACK` with requeue | Retry after 1, 2, 4, ... s (at most 60) | Dead-letter queue |
+| No answer within the ack timeout (30 s) | Same; the connection stays open and a late `ACK` gets `UNKNOWN_MESSAGE` | Dead-letter queue |
+| The connection ended | Requeued at once | Dead-letter queue |
+| The connection ended before the message was sent | Requeued at once, attempt not counted | Requeued |
+| `NACK` without requeue | Dead-letter queue at once | Dead-letter queue |
+| A client reads nothing for the whole ack timeout | Its connection is closed | As for an ended connection |
+
+The dead-letter queue of `orders` is `orders.dlq`. It is an ordinary queue to subscribe to, except
+that its messages are retried without limit and `NACK` without requeue deletes them.
+
+The ack timer starts when the `DELIVER` is written, not when the message joins the outbox, so a
+message cannot use up its attempts without being sent.
+
+| Crash happens... | After a restart |
+|---|---|
+| While a message waits for its retry | Ready at once; the attempt count carries on |
+| Moved in memory, `MOVE` not yet written | Still on its own queue. If its attempts are used up, start-up moves it again |
+| `MOVE` written, before `OK` | On the dead-letter queue only |
+| On the last attempt, not yet acked | Start-up moves it to the dead-letter queue, so crashes cannot reset the limit |
+
+`tests/crash/test_crash_retries.py` has a test for each row.
+
+| Choice | Why | Cost |
+|---|---|---|
+| One `MOVE` record | A crash cannot leave the message on both queues or on neither | A new record type |
+| Disconnects count as attempts | A message that crashes its consumers must stop somewhere | Messages that were only buffered count too |
+| Delays kept in memory only | No extra record per retry | A restart retries early |
+| One timer per sent message | Simple and exact; `asyncio` keeps them in a heap | A timer object per unacked message |
+
+Known gaps: the reason for a dead letter is only in the broker's log output, and delayed messages
+(publish now, deliver later) are a separate feature.
 
 ## Storage: the write-ahead log
 
@@ -235,8 +272,9 @@ when one is full and on every start. Each record is:
 | Record | Payload | Written when | Waits for the disk? |
 |---|---|---|---|
 | `ADD` | `id`, `queue`, `body` | `PUBLISH`, before the message is queued and before `OK` | per the fsync policy |
-| `ACK` | `id` | `ACK`, or `NACK` without requeue, after the dispatcher accepted it, before `OK` | per the fsync policy |
-| `DELIVERED` | `id` | each time the dispatcher hands the message out | no: best effort |
+| `ACK` | `id` | `ACK`, or `NACK` without requeue on a dead-letter queue, after the dispatcher accepted it, before `OK` | per the fsync policy |
+| `DELIVERED` | `id` | each time the message is sent to a consumer | no: best effort |
+| `MOVE` | `id`, `queue` | the message goes to its dead-letter queue | only for `NACK` without requeue, before `OK` |
 
 **How a record becomes durable.** `append` runs on the event loop: it encodes the record, adds it
 to an in-memory batch and returns a sequence number, without blocking. One writer task hands the
@@ -423,12 +461,10 @@ truth.
 | Broker, `ACK` sent, no `OK` | `OutcomeUnknownError` | Acked or redelivered; idempotency covers both |
 | Client process, after `PUBLISH` was written | Nothing (dead) | It may be stored; a restarted application may publish it again |
 | Client process, holding unacked messages | Nothing (dead) | The OS closes the socket; the broker requeues them for other consumers with `attempt` + 1 |
-| Client machine or network dies | Nothing | No FIN reaches the broker, so it keeps the messages until TCP gives up |
+| Client machine or network dies | Nothing | No FIN reaches the broker, so it keeps the messages until their ack timeout |
 
 Known gaps:
 
-- **A vanished client machine holds its messages for a long time** (the last row above). Ack
-  timeouts on the broker fix this.
 - **No producer de-duplication.** A retried `PUBLISH` can store a message twice. The producer
   `id` on `PUBLISH` is reserved for this and not exposed by the client until the broker uses it.
 - **No sync wrapper, no TLS, no automatic reconnect.**
@@ -443,8 +479,8 @@ Known gaps:
 5. The queue enqueues the message.
 6. The server replies `OK` to the producer. This reply is the promise that the message is safe,
    so it is sent only after step 4.
-7. The dispatcher takes the message from the queue, marks it in flight (a deadline comes with
-   ack timeouts), appends a `DELIVERED` record without waiting, and delivers it to a consumer.
+7. The dispatcher takes the message from the queue, marks it in flight, starts
+   its ack timer, appends a `DELIVERED` record without waiting, and delivers it to a consumer.
 8. The consumer sends `ACK`. The queue forgets the message, storage appends an `ACK` record, and
    the `OK` is sent once that is durable.
 

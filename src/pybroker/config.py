@@ -33,8 +33,14 @@ class BrokerConfig:
     # Compaction rewrites the sealed segments into one file once there are this many
     # sealed files. 0 turns compaction off.
     compact_after_segments: int = 4
+    # How long a consumer may hold a message before the broker takes it back. Must
+    # cover its whole prefetch: the last of 10 buffered messages waits for the other 9.
     ack_timeout_seconds: float = 30.0
+    # Deliveries before a message goes to its dead-letter queue (ADR 0011).
     max_delivery_attempts: int = 5
+    # Wait before a retry: base, 2x base, 4x base, ... up to max.
+    retry_base_seconds: float = 1.0
+    retry_max_seconds: float = 60.0
     # Largest frame body the broker will read. Checked before the body is read, so a
     # client cannot make the broker allocate a huge buffer by lying in the header.
     max_frame_bytes: int = 1024 * 1024  # 1 MiB

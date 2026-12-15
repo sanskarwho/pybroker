@@ -58,7 +58,7 @@ between. The broker does not require rids to be unique; that is the client's bus
   (see the crash table in `architecture.md`) without a protocol change.
 - The `OK` for `PUBLISH` is the promise that the message is safely stored: its record is in the
   write-ahead log, fsynced under the default `--fsync always`. The `OK` for `ACK` (and for
-  `NACK` without requeue) means the same for the ack: the message will not be delivered again,
+  `NACK` without requeue) means the same for the ack: the message will not return to its queue,
   even after a crash. `--fsync batch` and `never` weaken both to "written to the operating
   system", which survives a crash of the broker but not a power cut
   ([ADR 0009](decisions/0009-write-ahead-log.md)).
@@ -73,8 +73,13 @@ between. The broker does not require rids to be unique; that is the client's bus
   had not acked is then delivered again, with `attempt` one higher.
 - `ACK` and `NACK` are accepted only from the connection the message was delivered to
   ([ADR 0006](decisions/0006-delivery-and-ack-rules.md)).
-- `NACK` with `requeue: true` puts the message back at the front of its queue. With
-  `requeue: false` the message is dropped (there is no dead-letter queue yet).
+- `NACK` with `requeue: true` delivers the message again after a delay that doubles with each
+  attempt. With `requeue: false`, or when its attempts are used up, the message moves to the
+  dead-letter queue `<queue>.dlq`, an ordinary queue. `requeue: false` on a dead-letter queue
+  deletes the message ([ADR 0011](decisions/0011-retries-and-dead-letters.md)).
+- A message not answered within the broker's ack timeout is taken back and delivered again, perhaps
+  to another connection. A late `ACK` or `NACK` then gets `UNKNOWN_MESSAGE`. A connection that
+  reads nothing for that long is closed.
 
 Example:
 

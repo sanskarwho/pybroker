@@ -15,6 +15,7 @@ from pybroker.storage import (
     AckRecord,
     AddRecord,
     DeliveredRecord,
+    MoveRecord,
     Record,
     StorageError,
     WriteAheadLog,
@@ -195,6 +196,31 @@ async def test_a_cancelled_waiter_does_not_disturb_others(
     fsync.gate.set()
     async with asyncio.timeout(TIMEOUT):
         await second
+
+
+async def test_flush_waits_for_records_nobody_waited_for(
+    make_log: MakeLog, fsync: FakeFsync, tmp_path: Path
+) -> None:
+    log = await make_log("always")
+    fsync.gate.clear()
+    log.moved("m1", "q.dlq")
+    flushing = asyncio.create_task(log.flush())
+    await asyncio.sleep(0.05)
+    assert not flushing.done()
+    fsync.gate.set()
+    async with asyncio.timeout(TIMEOUT):
+        await flushing
+    assert records_on_disk(tmp_path) == [MoveRecord("m1", "q.dlq")]
+
+
+async def test_flush_fails_once_the_log_has_failed(make_log: MakeLog, fsync: FakeFsync) -> None:
+    log = await make_log("always")
+    fsync.fail_after = fsync.calls
+    with pytest.raises(StorageError):
+        await log.write(add(1))
+    log.moved("m1", "q.dlq")  # dropped, so a flush must not claim it is safe
+    with pytest.raises(StorageError):
+        await log.flush()
 
 
 async def test_appending_after_close_is_refused(make_log: MakeLog) -> None:

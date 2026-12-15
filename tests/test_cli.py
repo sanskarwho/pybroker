@@ -100,6 +100,12 @@ async def test_a_failed_log_stops_the_broker(config: BrokerConfig) -> None:
     await client.close()
 
 
+def test_main_rejects_nonsense_retry_settings(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit) as info:
+        main(["serve", "--data-dir", str(tmp_path), "--max-attempts", "0"])
+    assert info.value.code == 2
+
+
 def test_main_serve_reports_refusal(tmp_path: Path) -> None:
     corrupt_log(tmp_path)
     assert main(["serve", "--port", "0", "--data-dir", str(tmp_path)]) == EXIT_REFUSED
