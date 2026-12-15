@@ -23,6 +23,7 @@ command may have half happened.
 
 from __future__ import annotations
 
+import heapq
 import logging
 import time
 from collections.abc import Iterable
@@ -41,6 +42,7 @@ from pybroker.protocol import (
     Ok,
     Publish,
     PublishTopic,
+    Stats,
     Subscribe,
     Unbind,
 )
@@ -48,9 +50,14 @@ from pybroker.queues import Message, UnknownMessageError, new_message_id
 from pybroker.retries import RetryPolicy
 from pybroker.router import BindingLimitError, QueueLimitError, Router
 from pybroker.server import Connection, HandledCommand
+from pybroker.stats import Counters
 from pybroker.storage import AckRecord, AddRecord, BindRecord, FanoutRecord, Record, UnbindRecord
 
 logger = logging.getLogger(__name__)
+
+
+# The most queues one STATS reply lists, so that it always fits in a frame.
+MAX_QUEUES_IN_STATS = 1000
 
 
 class Log(Protocol):
@@ -79,13 +86,15 @@ class Broker:
     def __init__(self, config: BrokerConfig, log: Log) -> None:
         self.router = Router(config.max_queues, config.max_bindings)
         self._log = log
+        self.counters = Counters()
+        self._started = time.monotonic()
         self.limits = Limits(
             max_queue_messages=config.max_queue_messages,
             max_pending_bytes=config.max_pending_bytes,
         )
         self.dispatcher = Dispatcher(
             RetryPolicy.from_config(config),
-            on_deliver=lambda message: log.delivered(message.id),
+            on_deliver=self._delivered,
             on_dead_letter=self._dead_lettered,
         )
 
@@ -104,16 +113,26 @@ class Broker:
         try:
             return await self._carry_out(connection, command)
         except (QueueFullError, QueueLimitError, BindingLimitError, UnknownMessageError) as exc:
+            if not isinstance(exc, UnknownMessageError):
+                self.counters.refused += 1
             # Raised before anything was stored, so "failed" is the whole truth.
             return Err(rid=command.rid, code=exc.code, message=str(exc), fatal=False)
 
     async def disconnected(self, connection: Connection) -> None:
         await self.dispatcher.disconnect(connection)
 
+    def _delivered(self, message: Message) -> None:
+        """``message`` is about to be sent to a consumer."""
+        self.counters.delivered += 1
+        if message.attempt > 1:
+            self.counters.redelivered += 1
+        self._log.delivered(message.id)
+
     def _dead_lettered(self, message: Message) -> None:
         """``message`` is about to join its dead-letter queue, ``message.queue``."""
         self.router.add_internal(message.queue)
         self.limits.move(message.id, message.queue)
+        self.counters.dead_lettered += 1
         _failpoints.crash_at("dead_letter.before_record")
         self._log.moved(message.id, message.queue)
 
@@ -134,6 +153,7 @@ class Broker:
             self.limits.release(command.id)
             await self._log.write(AckRecord(command.id))
             _failpoints.crash_at("ack.after_record")
+            self.counters.acked += 1
             return Ok(rid=command.rid)
         if isinstance(command, Nack):
             kept = self.dispatcher.nack(connection, command.id, command.requeue)
@@ -154,7 +174,35 @@ class Broker:
             self.router.unbind(command.queue, command.pattern)
             await self._log.write(UnbindRecord(command.queue, command.pattern))
             return Ok(rid=command.rid)
+        if isinstance(command, Stats):
+            return Ok(rid=command.rid, stats=self.stats())
         assert_never(command)
+
+    def stats(self) -> dict[str, JsonValue]:
+        """A snapshot for STATS. Lists the queues holding the most messages first."""
+        names = self.router.queues
+        listed = heapq.nsmallest(
+            MAX_QUEUES_IN_STATS, names, key=lambda name: (-self.limits.count(name), name)
+        )
+        return {
+            "uptime_seconds": round(time.monotonic() - self._started, 3),
+            "pending_bytes": self.limits.pending_bytes,
+            "max_pending_bytes": self.limits.max_pending_bytes,
+            "binding_count": len(self.router.bindings),
+            "queue_count": len(names),
+            "totals": self.counters.snapshot(),
+            "queues": [self._queue_stats(name) for name in listed],
+        }
+
+    def _queue_stats(self, name: str) -> dict[str, JsonValue]:
+        queue = self.dispatcher.queue(name)  # None if it was only bound or declared
+        return {
+            "name": name,
+            "ready": queue.ready_count if queue else 0,
+            "in_flight": queue.in_flight_count if queue else 0,
+            "delayed": queue.delayed_count if queue else 0,
+            "consumers": self.dispatcher.consumer_count(name),
+        }
 
     async def _publish(self, command: Publish) -> Ok:
         message_id = new_message_id()
@@ -213,6 +261,7 @@ class Broker:
                 self.limits.release(message.id)
             raise
         for message in messages:
+            self.counters.published += 1
             self.dispatcher.publish(message)
 
 

@@ -56,6 +56,10 @@ class Limits:
         self._refusing: set[str] = set()  # queues already warned about
         self.pending_bytes = 0
 
+    @property
+    def max_pending_bytes(self) -> int:
+        return self._max_pending_bytes
+
     def count(self, queue: str) -> int:
         """Messages on ``queue``, not yet acked, plus publishes still being stored."""
         return self._counts.get(queue, 0)

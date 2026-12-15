@@ -142,6 +142,10 @@ class Dispatcher:
         """The queue called ``name``, or None if nothing has used it yet."""
         return self._queues.get(name)
 
+    def consumer_count(self, name: str) -> int:
+        """How many connections are subscribed to queue ``name``."""
+        return len(self._consumers.get(name, ()))
+
     def unacked(self, connection: Sender) -> tuple[Message, ...]:
         """Every message ``connection`` holds, across all its subscriptions."""
         client = self._clients.get(connection)

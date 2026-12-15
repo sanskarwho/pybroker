@@ -28,6 +28,7 @@ from pybroker.protocol import (
     Publish,
     PublishTopic,
     Reply,
+    Stats,
     Subscribe,
     Unbind,
     decode_command,
@@ -45,7 +46,7 @@ _CLOSE_TIMEOUT_SECONDS = 1.0
 
 # The commands the server passes on. HELLO is about the connection itself, so the
 # server answers it and nobody else sees it.
-HandledCommand: TypeAlias = Publish | Subscribe | Ack | Nack | PublishTopic | Bind | Unbind
+HandledCommand: TypeAlias = Publish | Subscribe | Ack | Nack | PublishTopic | Bind | Unbind | Stats
 
 
 class CommandHandler(Protocol):
