@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import get_args
 
 from pybroker import __version__
+from pybroker.backpressure import Limits
 from pybroker.broker import Broker
 from pybroker.compaction import Compactor
 from pybroker.config import BrokerConfig, FsyncPolicy
@@ -95,6 +96,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=_DEFAULTS.retry_max_seconds,
         help="longest wait before a retry, in seconds (default: %(default)s)",
+    )
+    serve_parser.add_argument(
+        "--max-queue-messages",
+        type=int,
+        default=_DEFAULTS.max_queue_messages,
+        help="refuse publishes to a queue holding this many messages (default: %(default)s)",
+    )
+    serve_parser.add_argument(
+        "--max-pending-bytes",
+        type=int,
+        default=_DEFAULTS.max_pending_bytes,
+        help="refuse publishes once all messages held reach this size (default: %(default)s)",
     )
     return parser
 
@@ -179,9 +192,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_delivery_attempts=args.max_attempts,
             retry_base_seconds=args.retry_base,
             retry_max_seconds=args.retry_max,
+            max_queue_messages=args.max_queue_messages,
+            max_pending_bytes=args.max_pending_bytes,
         )
         try:
             RetryPolicy.from_config(config)
+            Limits(
+                max_queue_messages=config.max_queue_messages,
+                max_pending_bytes=config.max_pending_bytes,
+            )
         except ValueError as exc:
             parser.error(str(exc))
         try:

@@ -16,7 +16,8 @@ survive, and recovery rebuilds queues with ``put``. In-flight state is
 deliberately not saved, so after a restart every unacked message is ready
 again; ``attempt`` comes back from the log's DELIVERED records.
 
-Size limits are not enforced yet; they come with producer backpressure.
+Size limits are not enforced here: ``backpressure.py`` refuses a message before
+it is stored.
 
 Named ``queues`` (not ``queue``) to avoid confusion with the standard library module.
 """

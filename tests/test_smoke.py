@@ -11,12 +11,14 @@ from pybroker.cli import main
 from pybroker.config import BrokerConfig
 
 MODULES = [
+    "backpressure",
     "broker",
     "cli",
     "client",
     "config",
     "dispatcher",
     "protocol",
+    "retries",
     "queues",
     "router",
     "server",

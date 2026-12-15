@@ -47,3 +47,9 @@ class BrokerConfig:
     # Queues are created on first use (ADR 0004). This caps how many, so a typo-prone
     # or hostile client cannot create them without limit. Existing queues always work.
     max_queues: int = 1000
+    # Backpressure (ADR 0012): past either limit a PUBLISH is refused with QUEUE_FULL.
+    # Per queue, so that one queue nobody reads cannot take everything ...
+    max_queue_messages: int = 100_000
+    # ... and for the whole broker, in bytes of JSON plus 1 KiB per message. Large nested
+    # bodies use several times their JSON size in memory, so leave headroom.
+    max_pending_bytes: int = 256 * 1024 * 1024

@@ -109,6 +109,15 @@ class BrokerError(ClientError):
         self.fatal = fatal
 
 
+class QueueFullError(BrokerError):
+    """The broker refused a PUBLISH because it holds too many unacked messages.
+
+    Nothing was stored, so publishing the same message again cannot create a
+    duplicate. Wait before trying again, longer each time, or drop the message or
+    slow its source. The connection still works, and acks on it help to make room.
+    """
+
+
 class ConnectionLostError(ClientError):
     """The connection is gone.
 
@@ -206,6 +215,7 @@ class Client:
 
         Returning means the broker has the message. On OutcomeUnknownError it may
         or may not: publishing again can create a duplicate, with a new id.
+        Raises QueueFullError if the broker has no room; try again later.
         Raises ValueError (before sending) if the body cannot be encoded as JSON or
         the frame would be larger than ``max_frame_bytes``.
         """
@@ -390,7 +400,8 @@ class Client:
             if isinstance(reply, Ok):
                 future.set_result(reply)
             else:
-                future.set_exception(BrokerError(reply.code, reply.message, fatal=reply.fatal))
+                error = QueueFullError if reply.code == "QUEUE_FULL" else BrokerError
+                future.set_exception(error(reply.code, reply.message, fatal=reply.fatal))
         if isinstance(reply, Err) and reply.fatal:
             self._shut(f"fatal error from the broker: {reply.code}", clean=False)
 

@@ -100,9 +100,10 @@ async def test_a_failed_log_stops_the_broker(config: BrokerConfig) -> None:
     await client.close()
 
 
-def test_main_rejects_nonsense_retry_settings(tmp_path: Path) -> None:
+@pytest.mark.parametrize("flag", ["--max-attempts", "--max-queue-messages"])
+def test_main_rejects_nonsense_settings(tmp_path: Path, flag: str) -> None:
     with pytest.raises(SystemExit) as info:
-        main(["serve", "--data-dir", str(tmp_path), "--max-attempts", "0"])
+        main(["serve", "--data-dir", str(tmp_path), flag, "0"])
     assert info.value.code == 2
 
 
