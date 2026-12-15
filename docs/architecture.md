@@ -590,6 +590,12 @@ This table is the heart of the design. Every row has a crash test in
 | After the `ACK` record is written, before its `OK` | No reply to the ack | The message is gone for good. | `test_crash_after_the_ack_record_before_its_ok` |
 | After the `OK` for `ACK` | Ack accepted | The message is gone for good. | `test_crash_after_the_ok_for_an_ack` |
 
+These tests kill the broker at steps chosen by hand. `tests/crash/test_random_kills.py` covers the steps
+nobody thought of: it kills a busy broker at random moments, over and over on the same data directory,
+with random fsync policies and constant compaction. At the end, every message with an `OK` must have
+been acked or still be there, and no message whose ack got an `OK` may have come back. It prints its
+seed, and `PYBROKER_KILL_ROUNDS` makes it run longer.
+
 ## The fsync trade-off
 
 A write the operating system has accepted may still sit in a memory buffer, not yet on the disk.
