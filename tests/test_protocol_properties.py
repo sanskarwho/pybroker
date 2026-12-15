@@ -38,6 +38,7 @@ from pybroker.protocol import (
     ProtocolError,
     Publish,
     PublishTopic,
+    Replicate,
     Reply,
     Stats,
     Subscribe,
@@ -94,6 +95,7 @@ commands: st.SearchStrategy[Command] = st.one_of(
     st.builds(Bind, rid=rids, queue=names, pattern=patterns),
     st.builds(Unbind, rid=rids, queue=names, pattern=patterns),
     st.builds(Stats, rid=rids),
+    st.builds(Replicate, rid=rids, cluster=st.none() | names, term=rids),
 )
 
 replies: st.SearchStrategy[Reply] = st.one_of(

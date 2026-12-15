@@ -52,6 +52,7 @@ between. The broker does not require rids to be unique; that is the client's bus
 | `BIND` | `rid`, `queue`, `pattern` | `OK` |
 | `UNBIND` | `rid`, `queue`, `pattern` | `OK` |
 | `STATS` | `rid` | `OK` with `stats`, an object described below |
+| `REPLICATE` | `rid`, `term`, optional `cluster` | `OK`, then the connection carries the log (see [Replication](#replication)) |
 
 - `HELLO` must be the first command on a connection. It is how a future version 2 broker and a
   version 1 client find out they cannot talk, instead of misreading each other. Any other command
@@ -117,6 +118,7 @@ Example:
 | `uptime_seconds` | Since the broker started. If it went down, the broker restarted and the totals began again at 0 |
 | `pending_bytes`, `max_pending_bytes` | What the messages held count for, and the limit |
 | `queue_count`, `binding_count` | How many exist |
+| `replicas` | Followers in sync |
 | `totals` | Since start-up: `published` (one per copy), `delivered`, `redelivered`, `acked`, `dead_lettered`, `refused` |
 | `queues` | Up to 1000 objects, most messages first: `name`, `ready`, `in_flight`, `delayed`, `consumers` |
 
@@ -160,6 +162,9 @@ Decoding is strict. A message that breaks any of these rules is rejected:
 | `BAD_FIELD` | no | A field is missing, unknown, of the wrong type, or out of range. |
 | `QUEUE_LIMIT` | no | `PUBLISH` or `SUBSCRIBE` named a new queue, but `max_queues` queues already exist. The command was not carried out ([ADR 0004](decisions/0004-create-queues-on-first-use.md)). |
 | `BINDING_LIMIT` | no | `BIND` would pass `max_bindings`. Nothing was changed. |
+| `NOT_ENOUGH_REPLICAS` | no | Too few followers are in sync to confirm a `PUBLISH`, `PUBLISH_TOPIC`, `BIND` or `UNBIND`. Nothing was stored ([ADR 0017](decisions/0017-replication.md)). |
+| `REPLICATION_OFF` | yes | `REPLICATE` was sent to a broker started without `--replicas`. |
+| `WRONG_CLUSTER`, `STALE_PRIMARY` | yes | The follower's data belongs to another cluster, or is newer than this broker's. |
 | `QUEUE_FULL` | no | `PUBLISH` would take its queue past `max_queue_messages` or the broker past `max_pending_bytes`. Nothing was stored, so repeating it later is safe ([ADR 0012](decisions/0012-refuse-publishes-when-full.md)). |
 | `UNKNOWN_MESSAGE` | no | `ACK` or `NACK` named a message that is not in flight to this connection: unknown, already acked, never delivered, or delivered to another connection ([ADR 0006](decisions/0006-delivery-and-ack-rules.md)). The command was not carried out. |
 
@@ -175,6 +180,23 @@ nothing else on the connection could be understood.
 
 `rid` in `ERR` is the request id of the failed command when it could be read, and `null` when it
 could not (for example, the body was not JSON).
+
+## Replication
+
+Only brokers use this. After the `OK` for `REPLICATE` the frames are no longer JSON: the first byte is the
+kind of frame. Sequence numbers are 8 bytes, big-endian. Log records have the format described in
+`architecture.md`.
+
+| From | First byte | Then |
+|---|---|---|
+| Primary | `H` | JSON with `cluster` and `term`. Always first |
+| Primary | `S` | Log records: a part of the snapshot |
+| Primary | `E` | A sequence number: the snapshot is complete and holds everything up to it |
+| Primary | `R` | The sequence number of the last record, then new log records |
+| Primary | `P` | Nothing: a ping, after 3 s without other frames |
+| Follower | `A` | A sequence number: everything up to it is on the follower's disk. Answers `E`, `R` and `P` |
+
+A side that hears nothing for 15 s closes the connection.
 
 ## Disconnects and crashes
 

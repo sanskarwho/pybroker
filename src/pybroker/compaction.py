@@ -32,7 +32,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 
 from pybroker import _failpoints
 from pybroker.storage import (
@@ -41,6 +41,7 @@ from pybroker.storage import (
     BindRecord,
     DeliveredRecord,
     LogState,
+    Record,
     SegmentFile,
     WriteAheadLog,
     encode_record,
@@ -57,6 +58,16 @@ logger = logging.getLogger(__name__)
 Step = Callable[[str], None]
 
 _O_BINARY: int = getattr(os, "O_BINARY", 0)
+
+
+def live_records(state: LogState) -> Iterator[Record]:
+    """The shortest log that leaves ``state``. Replication sends the same as its snapshot."""
+    for binding in state.bindings:
+        yield BindRecord(*binding)
+    for record in state.live.values():
+        yield record
+        for _ in range(state.deliveries.get(record.message_id, 0)):
+            yield DeliveredRecord(record.message_id)
 
 
 def compact(files: Sequence[SegmentFile], *, step: Step = _failpoints.crash_at) -> SegmentFile:
@@ -78,13 +89,7 @@ def compact(files: Sequence[SegmentFile], *, step: Step = _failpoints.crash_at) 
         files[0].first, files[-1].last, directory / range_name(files[0].first, files[-1].last)
     )
     temporary = output.path.with_name(output.path.name + TEMPORARY_SUFFIX)
-    parts = [SEGMENT_HEADER]
-    parts.extend(encode_record(BindRecord(*binding)) for binding in state.bindings)
-    for record in state.live.values():
-        parts.append(encode_record(record))
-        delivered = encode_record(DeliveredRecord(record.message_id))
-        parts.extend([delivered] * state.deliveries.get(record.message_id, 0))
-    data = b"".join(parts)
+    data = SEGMENT_HEADER + b"".join(encode_record(record) for record in live_records(state))
 
     try:
         _write_file(temporary, data)

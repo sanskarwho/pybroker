@@ -47,6 +47,7 @@ from pybroker.protocol import (
     Unbind,
 )
 from pybroker.queues import Message, UnknownMessageError, new_message_id
+from pybroker.replication import NotEnoughReplicasError, ReplicationHub
 from pybroker.retries import RetryPolicy
 from pybroker.router import BindingLimitError, QueueLimitError, Router
 from pybroker.server import Connection, HandledCommand
@@ -83,9 +84,12 @@ class Log(Protocol):
 class Broker:
     """The CommandHandler the server runs with: router, dispatcher and log."""
 
-    def __init__(self, config: BrokerConfig, log: Log) -> None:
+    def __init__(
+        self, config: BrokerConfig, log: Log, replicas: ReplicationHub | None = None
+    ) -> None:
         self.router = Router(config.max_queues, config.max_bindings)
         self._log = log
+        self._replicas = replicas
         self.counters = Counters()
         self._started = time.monotonic()
         self.limits = Limits(
@@ -112,7 +116,13 @@ class Broker:
         """Carry out ``command``. Never sends anything itself (see ``Dispatcher``)."""
         try:
             return await self._carry_out(connection, command)
-        except (QueueFullError, QueueLimitError, BindingLimitError, UnknownMessageError) as exc:
+        except (
+            QueueFullError,
+            QueueLimitError,
+            BindingLimitError,
+            NotEnoughReplicasError,
+            UnknownMessageError,
+        ) as exc:
             if not isinstance(exc, UnknownMessageError):
                 self.counters.refused += 1
             # Raised before anything was stored, so "failed" is the whole truth.
@@ -137,6 +147,10 @@ class Broker:
         self._log.moved(message.id, message.queue)
 
     async def _carry_out(self, connection: Connection, command: HandledCommand) -> Ok:
+        if self._replicas is not None and isinstance(
+            command, Publish | PublishTopic | Bind | Unbind
+        ):
+            self._replicas.check_ready()  # these wait for the followers
         if isinstance(command, Publish):
             return await self._publish(command)
         if isinstance(command, PublishTopic):
@@ -189,6 +203,7 @@ class Broker:
             "pending_bytes": self.limits.pending_bytes,
             "max_pending_bytes": self.limits.max_pending_bytes,
             "binding_count": len(self.router.bindings),
+            "replicas": self._replicas.in_sync if self._replicas else 0,
             "queue_count": len(names),
             "totals": self.counters.snapshot(),
             "queues": [self._queue_stats(name) for name in listed],

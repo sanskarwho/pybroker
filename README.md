@@ -118,6 +118,15 @@ tls = ssl.create_default_context(cafile="cert.pem")
 client = await Client.connect("broker.example", 5555, token=token, tls=tls)
 ```
 
+To survive the loss of a whole machine, keep a copy on another one. An `OK` then means that the message is on both
+disks ([ADR 0017](docs/decisions/0017-replication.md)):
+
+```
+pybroker serve --port 5555 --data-dir a --replicas 1          # the primary
+pybroker serve --data-dir b --follow 127.0.0.1:5555           # the follower
+pybroker serve --port 5555 --data-dir b                       # later: take over from the primary
+```
+
 See what it is doing, with rates per second ([ADR 0015](docs/decisions/0015-stats-command.md)):
 
 ```
