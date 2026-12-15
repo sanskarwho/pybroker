@@ -26,6 +26,7 @@ from pybroker.protocol import (
     MAX_PREFETCH,
     MAX_RID,
     Ack,
+    Bind,
     Command,
     Deliver,
     Err,
@@ -36,8 +37,10 @@ from pybroker.protocol import (
     Ok,
     ProtocolError,
     Publish,
+    PublishTopic,
     Reply,
     Subscribe,
+    Unbind,
     decode_command,
     decode_reply,
     encode_command,
@@ -67,6 +70,10 @@ json_values: st.SearchStrategy[JsonValue] = st.recursive(
     max_leaves=20,
 )
 
+words = st.from_regex(r"[A-Za-z0-9_-]{1,10}", fullmatch=True)
+topics = st.lists(words, min_size=1, max_size=16).map(".".join)
+patterns = st.lists(words | st.sampled_from("*#"), min_size=1, max_size=16).map(".".join)
+
 commands: st.SearchStrategy[Command] = st.one_of(
     st.builds(Hello, rid=rids, version=st.just(1)),
     st.builds(
@@ -82,10 +89,15 @@ commands: st.SearchStrategy[Command] = st.one_of(
     ),
     st.builds(Ack, rid=rids, id=names),
     st.builds(Nack, rid=rids, id=names, requeue=st.booleans()),
+    st.builds(PublishTopic, rid=rids, topic=topics, body=json_values),
+    st.builds(Bind, rid=rids, queue=names, pattern=patterns),
+    st.builds(Unbind, rid=rids, queue=names, pattern=patterns),
 )
 
 replies: st.SearchStrategy[Reply] = st.one_of(
-    st.builds(Ok, rid=rids, id=st.none() | names, version=st.none() | st.just(1)),
+    st.builds(
+        Ok, rid=rids, id=st.none() | names, version=st.none() | st.just(1), queues=st.none() | rids
+    ),
     st.builds(Err, rid=st.none() | rids, code=utf8_text, message=utf8_text, fatal=st.booleans()),
     st.builds(
         Deliver,
@@ -93,6 +105,7 @@ replies: st.SearchStrategy[Reply] = st.one_of(
         id=names,
         body=json_values,
         attempt=st.integers(min_value=1, max_value=MAX_RID),
+        topic=st.none() | topics,
     ),
 )
 

@@ -54,6 +54,7 @@ class Message:
     body: JsonValue
     attempt: int = 0
     due_ms: int | None = None
+    topic: str | None = None  # if it was published to a topic
 
 
 class UnknownMessageError(Exception):

@@ -419,6 +419,7 @@ class Dispatcher:
                         id=message.id,
                         body=message.body,
                         attempt=message.attempt,
+                        topic=message.topic,
                     )
                     async with asyncio.timeout(timeout):
                         await connection.send(deliver)

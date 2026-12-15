@@ -1,7 +1,7 @@
 """The command handler: connects the server to the router, dispatcher and log.
 
 Responsibility:
-    - Carry out PUBLISH, SUBSCRIBE, ACK and NACK by calling the router and the
+    - Carry out every command but HELLO by calling the router and the
       dispatcher, and return the OK or ERR the server sends back.
     - Turn the errors a client can cause with a valid command (QueueLimitError,
       QueueFullError, UnknownMessageError) into non-fatal ERRs, so the connection
@@ -11,7 +11,8 @@ Responsibility:
     - Write the log records that make it durable (ADR 0009): ADD before a
       message is queued and before its OK; ACK after the dispatcher accepted an
       ACK, before the OK; MOVE when a message goes to its dead-letter queue, and
-      before the OK if a NACK without requeue sent it there; DELIVERED (best
+      before the OK if a NACK without requeue sent it there; FANOUT, BIND and
+      UNBIND for topics (ADR 0014); DELIVERED (best
       effort) each time a message is sent.
     - At start-up, put the messages recovered from the log back on their queues.
 
@@ -31,12 +32,23 @@ from pybroker import _failpoints
 from pybroker.backpressure import Limits, QueueFullError, message_size
 from pybroker.config import BrokerConfig
 from pybroker.dispatcher import Dispatcher
-from pybroker.protocol import Ack, Err, Nack, Ok, Publish, Subscribe
+from pybroker.protocol import (
+    Ack,
+    Bind,
+    Err,
+    JsonValue,
+    Nack,
+    Ok,
+    Publish,
+    PublishTopic,
+    Subscribe,
+    Unbind,
+)
 from pybroker.queues import Message, UnknownMessageError, new_message_id
 from pybroker.retries import RetryPolicy
-from pybroker.router import QueueLimitError, Router
+from pybroker.router import BindingLimitError, QueueLimitError, Router
 from pybroker.server import Connection, HandledCommand
-from pybroker.storage import AckRecord, AddRecord, Record
+from pybroker.storage import AckRecord, AddRecord, BindRecord, FanoutRecord, Record, UnbindRecord
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +77,7 @@ class Broker:
     """The CommandHandler the server runs with: router, dispatcher and log."""
 
     def __init__(self, config: BrokerConfig, log: Log) -> None:
-        self.router = Router(config.max_queues)
+        self.router = Router(config.max_queues, config.max_bindings)
         self._log = log
         self.limits = Limits(
             max_queue_messages=config.max_queue_messages,
@@ -77,10 +89,12 @@ class Broker:
             on_dead_letter=self._dead_lettered,
         )
 
-    def restore(self, messages: Iterable[Message]) -> None:
-        """Put messages recovered from the log back, before the server starts."""
+    def restore(
+        self, messages: Iterable[Message], bindings: Iterable[tuple[str, str]] = ()
+    ) -> None:
+        """Put messages and bindings recovered from the log back, before the server starts."""
         messages = list(messages)
-        self.router.restore({message.queue for message in messages})
+        self.router.restore({message.queue for message in messages}, bindings)
         for message in messages:
             self.limits.hold(message.id, message.queue, message_size(message.body))
         self.dispatcher.restore(messages)
@@ -89,7 +103,7 @@ class Broker:
         """Carry out ``command``. Never sends anything itself (see ``Dispatcher``)."""
         try:
             return await self._carry_out(connection, command)
-        except (QueueFullError, QueueLimitError, UnknownMessageError) as exc:
+        except (QueueFullError, QueueLimitError, BindingLimitError, UnknownMessageError) as exc:
             # Raised before anything was stored, so "failed" is the whole truth.
             return Err(rid=command.rid, code=exc.code, message=str(exc), fatal=False)
 
@@ -106,6 +120,8 @@ class Broker:
     async def _carry_out(self, connection: Connection, command: HandledCommand) -> Ok:
         if isinstance(command, Publish):
             return await self._publish(command)
+        if isinstance(command, PublishTopic):
+            return await self._publish_topic(command)
         if isinstance(command, Subscribe):
             queue = self.router.declare(command.queue)
             self.dispatcher.subscribe(connection, queue, command.prefetch)
@@ -128,6 +144,16 @@ class Broker:
                 await self._log.flush()  # the MOVE record, already appended
                 _failpoints.crash_at("dead_letter.after_record")
             return Ok(rid=command.rid)
+        if isinstance(command, Bind):
+            self.router.bind(command.queue, command.pattern)
+            # Written even if it existed: the BIND that made it may still be waiting
+            # for its fsync, and this OK promises the same. Compaction drops repeats.
+            await self._log.write(BindRecord(command.queue, command.pattern))
+            return Ok(rid=command.rid)
+        if isinstance(command, Unbind):
+            self.router.unbind(command.queue, command.pattern)
+            await self._log.write(UnbindRecord(command.queue, command.pattern))
+            return Ok(rid=command.rid)
         assert_never(command)
 
     async def _publish(self, command: Publish) -> Ok:
@@ -135,21 +161,62 @@ class Broker:
         # Before routing, so a refused publish does not even create its queue.
         self.limits.reserve(message_id, command.queue, message_size(command.body))
         try:
-            # Direct routing gives exactly one queue. Unpacking fails loudly if
-            # topic routing ever returns more, because the OK has room for only
-            # one id and fan-out needs its own design.
             (queue,) = self.router.route(command.queue)
-            # A moment, not a duration, so that time the broker spends down counts.
-            due_ms = time.time_ns() // 1_000_000 + command.delay_ms if command.delay_ms else None
-            message = Message(id=message_id, queue=queue, body=command.body, due_ms=due_ms)
-            # Durable before it is queued: a consumer never works on a message
-            # that a crash could still make vanish. Durable before the OK: that
-            # is what the OK promises.
-            _failpoints.crash_at("publish.before_add")
-            await self._log.write(AddRecord(message.id, queue, message.body, due_ms))
-            _failpoints.crash_at("publish.after_add")
-        except BaseException:  # including a cancelled command
+        except QueueLimitError:
             self.limits.release(message_id)
             raise
-        self.dispatcher.publish(message)
-        return Ok(rid=command.rid, id=message.id)
+        due_ms = _due_ms(command.delay_ms)
+        record = AddRecord(message_id, queue, command.body, due_ms)
+        await self._store(record, [Message(message_id, queue, command.body, due_ms=due_ms)])
+        return Ok(rid=command.rid, id=message_id)
+
+    async def _publish_topic(self, command: PublishTopic) -> Ok:
+        copies = [(new_message_id(), queue) for queue in self.router.match(command.topic)]
+        if not copies:
+            return Ok(rid=command.rid, queues=0)
+        self._reserve_all(copies, command.body)
+        due_ms = _due_ms(command.delay_ms)
+        record = FanoutRecord(command.topic, command.body, tuple(copies), due_ms)
+        messages = [
+            Message(message_id, queue, command.body, due_ms=due_ms, topic=command.topic)
+            for message_id, queue in copies
+        ]
+        await self._store(record, messages)
+        return Ok(rid=command.rid, queues=len(copies))
+
+    def _reserve_all(self, copies: list[tuple[str, str]], body: JsonValue) -> None:
+        """Make room for every copy, or for none and raise QueueFullError."""
+        size = message_size(body)
+        reserved: list[str] = []
+        try:
+            for message_id, queue in copies:
+                self.limits.reserve(message_id, queue, size)
+                reserved.append(message_id)
+        except QueueFullError:
+            for message_id in reserved:
+                self.limits.release(message_id)
+            raise
+
+    async def _store(self, record: AddRecord | FanoutRecord, messages: list[Message]) -> None:
+        """Make a publish durable, then queue its messages. Room is already reserved.
+
+        Durable before it is queued: a consumer never works on a message that a
+        crash could still make vanish. Durable before the OK: that is what the OK
+        promises.
+        """
+        try:
+            _failpoints.crash_at("publish.before_add")
+            await self._log.write(record)
+            _failpoints.crash_at("publish.after_add")
+        except BaseException:  # including a cancelled command
+            for message in messages:
+                self.limits.release(message.id)
+            raise
+        for message in messages:
+            self.dispatcher.publish(message)
+
+
+def _due_ms(delay_ms: int) -> int | None:
+    """When a message may be delivered. A moment, not a duration, so that time the
+    broker spends down counts (ADR 0013)."""
+    return time.time_ns() // 1_000_000 + delay_ms if delay_ms else None

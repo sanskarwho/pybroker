@@ -2,8 +2,8 @@
 
 Responsibility:
     - Framing: where one message ends and the next begins on a TCP stream.
-    - Encoding and decoding commands (HELLO, PUBLISH, SUBSCRIBE, ACK, NACK) and
-      replies (OK, ERR, DELIVER).
+    - Encoding and decoding commands (HELLO, PUBLISH, SUBSCRIBE, ACK, NACK, BIND, ...)
+      and replies (OK, ERR, DELIVER).
     - Rejecting malformed or oversized input with a clear error.
 
 Knows nothing about queues or disk. See docs/protocol.md for the format.
@@ -149,6 +149,11 @@ MAX_NAME_LENGTH = 255
 # "this/parent directory".
 _NAME_RE = re.compile(rf"[A-Za-z0-9._-]{{1,{MAX_NAME_LENGTH}}}")
 
+# Topics and patterns are dot-separated words (ADR 0014). The limit on words bounds
+# the work of matching one topic against one pattern.
+MAX_TOPIC_WORDS = 16
+_WORD_RE = re.compile(r"[A-Za-z0-9_-]+")
+
 # Any value JSON can represent. A message body can be any of these.
 JsonValue: TypeAlias = "None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]"
 
@@ -206,17 +211,52 @@ class Nack:
     requeue: bool
 
 
-Command: TypeAlias = Hello | Publish | Subscribe | Ack | Nack
+@dataclass(frozen=True)
+class PublishTopic:
+    """Store a copy of ``body`` on every queue bound to a pattern that ``topic`` matches.
+
+    The OK says how many queues that was. All copies are stored, or none.
+    """
+
+    rid: int
+    topic: str
+    body: JsonValue
+    delay_ms: int = 0
+
+
+@dataclass(frozen=True)
+class Bind:
+    """From now on, copy messages whose topic matches ``pattern`` to ``queue``."""
+
+    rid: int
+    queue: str
+    pattern: str
+
+
+@dataclass(frozen=True)
+class Unbind:
+    """Undo a BIND. Messages already on the queue stay there."""
+
+    rid: int
+    queue: str
+    pattern: str
+
+
+Command: TypeAlias = Hello | Publish | Subscribe | Ack | Nack | PublishTopic | Bind | Unbind
 
 
 # These are by the broker
 @dataclass(frozen=True)
 class Ok:
-    """The command ``rid`` succeeded. ``id`` is set for PUBLISH, ``version`` for HELLO."""
+    """The command ``rid`` succeeded.
+
+    ``id`` is set for PUBLISH, ``version`` for HELLO, ``queues`` for PUBLISH_TOPIC.
+    """
 
     rid: int
     id: str | None = None
     version: int | None = None
+    queues: int | None = None
 
 
 @dataclass(frozen=True)
@@ -238,12 +278,16 @@ class Err:
 
 @dataclass(frozen=True)
 class Deliver:
-    """A message for a subscribed consumer. ``attempt`` starts at 1."""
+    """A message for a subscribed consumer. ``attempt`` starts at 1.
+
+    ``topic`` is set if the message was published to a topic.
+    """
 
     queue: str
     id: str
     body: JsonValue
     attempt: int
+    topic: str | None = None
 
 
 Reply: TypeAlias = Ok | Err | Deliver
@@ -362,6 +406,19 @@ def _name(obj: dict[str, Any], key: str) -> str:
     return value
 
 
+def _topic(obj: dict[str, Any], key: str, *, wildcards: bool = False) -> str:
+    """A topic, or with ``wildcards`` a pattern: 1-16 words joined by single dots."""
+    value = _str(obj, key)
+    words = value.split(".")
+    if len(value) > MAX_NAME_LENGTH or len(words) > MAX_TOPIC_WORDS:
+        raise _bad(f"{key} is longer than {MAX_NAME_LENGTH} characters or {MAX_TOPIC_WORDS} words")
+    for word in words:
+        if not _WORD_RE.fullmatch(word) and not (wildcards and word in ("*", "#")):
+            extra = ", or be '*' or '#'" if wildcards else ""
+            raise _bad(f"{key} must be words joined by '.', each from A-Z a-z 0-9 _ -{extra}")
+    return value
+
+
 def _rid(obj: dict[str, Any]) -> int:
     return _int(obj, "rid", minimum=0, maximum=MAX_RID)
 
@@ -405,7 +462,32 @@ def _decode_publish(obj: dict[str, Any]) -> Publish:
         queue=_name(obj, "queue"),
         body=obj["body"],
         id=_name(obj, "id") if "id" in obj else None,
-        delay_ms=_int(obj, "delay_ms", minimum=0, maximum=MAX_DELAY_MS) if "delay_ms" in obj else 0,
+        delay_ms=_delay_ms(obj),
+    )
+
+
+def _delay_ms(obj: dict[str, Any]) -> int:
+    return _int(obj, "delay_ms", minimum=0, maximum=MAX_DELAY_MS) if "delay_ms" in obj else 0
+
+
+def _decode_publish_topic(obj: dict[str, Any]) -> PublishTopic:
+    _check_keys(obj, "PUBLISH_TOPIC", {"rid", "topic", "body"}, {"delay_ms"})
+    return PublishTopic(
+        rid=_rid(obj), topic=_topic(obj, "topic"), body=obj["body"], delay_ms=_delay_ms(obj)
+    )
+
+
+def _decode_bind(obj: dict[str, Any]) -> Bind:
+    _check_keys(obj, "BIND", {"rid", "queue", "pattern"})
+    return Bind(
+        rid=_rid(obj), queue=_name(obj, "queue"), pattern=_topic(obj, "pattern", wildcards=True)
+    )
+
+
+def _decode_unbind(obj: dict[str, Any]) -> Unbind:
+    _check_keys(obj, "UNBIND", {"rid", "queue", "pattern"})
+    return Unbind(
+        rid=_rid(obj), queue=_name(obj, "queue"), pattern=_topic(obj, "pattern", wildcards=True)
     )
 
 
@@ -434,6 +516,9 @@ _COMMAND_DECODERS: dict[str, Callable[[dict[str, Any]], Command]] = {
     "SUBSCRIBE": _decode_subscribe,
     "ACK": _decode_ack,
     "NACK": _decode_nack,
+    "PUBLISH_TOPIC": _decode_publish_topic,
+    "BIND": _decode_bind,
+    "UNBIND": _decode_unbind,
 }
 
 
@@ -484,6 +569,22 @@ def encode_command(command: Command) -> bytes:
             obj = {"cmd": "ACK", "rid": command.rid, "id": command.id}
         case Nack():
             obj = {"cmd": "NACK", "rid": command.rid, "id": command.id, "requeue": command.requeue}
+        case PublishTopic():
+            obj = {
+                "cmd": "PUBLISH_TOPIC",
+                "rid": command.rid,
+                "topic": command.topic,
+                "body": command.body,
+            }
+            if command.delay_ms:
+                obj["delay_ms"] = command.delay_ms
+        case Bind() | Unbind():
+            obj = {
+                "cmd": type(command).__name__.upper(),
+                "rid": command.rid,
+                "queue": command.queue,
+                "pattern": command.pattern,
+            }
         case _:
             assert_never(command)
     return _dumps(obj)
@@ -493,11 +594,12 @@ def encode_command(command: Command) -> bytes:
 
 
 def _decode_ok(obj: dict[str, Any]) -> Ok:
-    _check_keys(obj, "OK", {"rid"}, {"id", "version"})
+    _check_keys(obj, "OK", {"rid"}, {"id", "version", "queues"})
     return Ok(
         rid=_rid(obj),
         id=_name(obj, "id") if "id" in obj else None,
         version=_int(obj, "version", minimum=0, maximum=MAX_RID) if "version" in obj else None,
+        queues=_int(obj, "queues", minimum=0, maximum=MAX_RID) if "queues" in obj else None,
     )
 
 
@@ -512,12 +614,13 @@ def _decode_err(obj: dict[str, Any]) -> Err:
 
 
 def _decode_deliver(obj: dict[str, Any]) -> Deliver:
-    _check_keys(obj, "DELIVER", {"queue", "id", "body", "attempt"})
+    _check_keys(obj, "DELIVER", {"queue", "id", "body", "attempt"}, {"topic"})
     return Deliver(
         queue=_name(obj, "queue"),
         id=_name(obj, "id"),
         body=obj["body"],
         attempt=_int(obj, "attempt", minimum=1, maximum=MAX_RID),
+        topic=_topic(obj, "topic") if "topic" in obj else None,
     )
 
 
@@ -548,6 +651,8 @@ def encode_reply(reply: Reply) -> bytes:
                 obj["id"] = reply.id
             if reply.version is not None:
                 obj["version"] = reply.version
+            if reply.queues is not None:
+                obj["queues"] = reply.queues
         case Err():
             obj = {
                 "cmd": "ERR",
@@ -564,6 +669,8 @@ def encode_reply(reply: Reply) -> bytes:
                 "body": reply.body,
                 "attempt": reply.attempt,
             }
+            if reply.topic is not None:
+                obj["topic"] = reply.topic
         case _:
             assert_never(reply)
     return _dumps(obj)
