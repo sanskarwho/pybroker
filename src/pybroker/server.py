@@ -89,9 +89,12 @@ class Connection:
         """End the connection from the broker's side.
 
         The read loop then sees the stream end, and the handler's
-        ``disconnected`` runs exactly as for a client that went away.
+        ``disconnected`` runs exactly as for a client that went away. What is
+        already written gets a moment to go out. Then the socket is cut off: a
+        client that has stopped reading would otherwise keep it open for good.
         """
         self._writer.close()
+        asyncio.get_running_loop().call_later(_CLOSE_TIMEOUT_SECONDS, self._writer.transport.abort)
 
 
 class Server:

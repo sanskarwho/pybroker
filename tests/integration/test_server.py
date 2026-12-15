@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import socket
 from collections.abc import AsyncIterator
 from dataclasses import replace
 
@@ -380,6 +381,54 @@ async def test_close_does_not_hang_on_a_client_that_stopped_reading(
         await server.close()
         with pytest.raises(ConnectionError):
             await pushing
+
+
+async def test_closing_a_connection_that_stopped_reading_ends_it(
+    server: Server, handler: FakeHandler
+) -> None:
+    # The dispatcher closes a consumer that does not read. Its unsent data can never
+    # be flushed, so without a cut-off the connection would stay open for good.
+    ended = asyncio.Event()
+
+    async def disconnected(connection: Connection) -> None:
+        ended.set()
+
+    handler.disconnected = disconnected  # type: ignore[method-assign]
+    # A fixed, small receive buffer. By default the OS grows the buffer of a client
+    # that does not read, and can swallow enough for the close to succeed anyway.
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+    sock.setblocking(False)
+    await asyncio.get_running_loop().sock_connect(sock, ("127.0.0.1", server.port))
+    client = Client(*await asyncio.open_connection(sock=sock))
+    await client.hello()
+    await client.send(Ack(rid=1, id="m1"))
+    assert await client.receive() == Ok(rid=1)
+
+    big = Deliver(queue="q", id="m1", body="x" * 8_000_000, attempt=1)
+
+    pushed = 0
+
+    async def push_forever() -> None:
+        nonlocal pushed
+        while True:
+            await handler.connections[0].send(big)
+            pushed += 1
+
+    sending = asyncio.create_task(push_forever())
+    # Wait until it is really stuck: for a while the socket buffers still fill up.
+    async with asyncio.timeout(TIMEOUT):
+        before = -1
+        while pushed != before:
+            before = pushed
+            await asyncio.sleep(0.5)
+    assert not sending.done()
+    handler.connections[0].close()
+    async with asyncio.timeout(TIMEOUT):
+        await ended.wait()
+    with pytest.raises(ConnectionError):
+        await sending
+    client.writer.close()
 
 
 async def test_close_lets_a_disconnect_in_progress_finish(
