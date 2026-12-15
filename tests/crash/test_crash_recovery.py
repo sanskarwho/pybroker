@@ -14,11 +14,9 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from broker_process import BrokerProcess, StartBroker
+from broker_process import StartBroker, bodies, connect, died_at_failpoint, recovered
 
-from pybroker._failpoints import EXIT_CODE
-from pybroker.client import Client, Message, OutcomeUnknownError
-from pybroker.protocol import JsonValue
+from pybroker.client import OutcomeUnknownError
 from pybroker.storage import (
     SEGMENT_HEADER,
     WAL_DIRECTORY,
@@ -30,35 +28,6 @@ from pybroker.storage import (
 pytestmark = pytest.mark.crash
 
 TIMEOUT = 10.0
-MARKER = "marker"
-
-
-async def connect(broker: BrokerProcess) -> Client:
-    port = await asyncio.to_thread(broker.port)
-    return await Client.connect("127.0.0.1", port)
-
-
-async def recovered(broker: BrokerProcess, queue: str = "q") -> list[Message]:
-    """Everything waiting on ``queue`` after a restart, acked as it is read."""
-    messages = []
-    async with await connect(broker) as client:
-        await client.publish(queue, MARKER)
-        subscription = await client.subscribe(queue)
-        async with asyncio.timeout(TIMEOUT):
-            async for message in subscription:
-                await message.ack()
-                if message.body == MARKER:
-                    break
-                messages.append(message)
-    return messages
-
-
-def bodies(messages: list[Message]) -> list[JsonValue]:
-    return [m.body for m in messages]
-
-
-async def died_at_failpoint(broker: BrokerProcess) -> None:
-    assert await asyncio.to_thread(broker.exit_code) == EXIT_CODE, broker.output
 
 
 # --- PUBLISH ------------------------------------------------------------------------

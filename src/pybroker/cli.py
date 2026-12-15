@@ -21,6 +21,7 @@ from typing import get_args
 
 from pybroker import __version__
 from pybroker.broker import Broker
+from pybroker.compaction import Compactor
 from pybroker.config import BrokerConfig, FsyncPolicy
 from pybroker.server import Server
 from pybroker.storage import CorruptLogError, DataDirectoryLockedError, open_log
@@ -58,6 +59,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=_DEFAULTS.fsync_interval_seconds,
         help="seconds between fsyncs with --fsync batch (default: %(default)s)",
     )
+    serve_parser.add_argument(
+        "--segment-bytes",
+        type=int,
+        default=_DEFAULTS.segment_bytes,
+        help="seal a log segment at about this size (default: %(default)s)",
+    )
+    serve_parser.add_argument(
+        "--compact-after",
+        type=int,
+        default=_DEFAULTS.compact_after_segments,
+        help="compact the log once this many segments are sealed; 0 never (default: %(default)s)",
+    )
     return parser
 
 
@@ -84,6 +97,7 @@ async def serve(
             exc,
         )
         return EXIT_REFUSED
+    compactor = Compactor(log, min_files=config.compact_after_segments)
     try:
         broker = Broker(config, log)
         broker.restore(recovery.messages)
@@ -92,10 +106,12 @@ async def serve(
         try:
             if on_ready is not None:
                 on_ready(server.port)
+            compactor.maybe_start()  # recovery may have left enough sealed files
             await _until_stopped(stop or asyncio.Event(), log.broken)
         finally:
             await server.close()
     finally:
+        await compactor.close()
         await log.close()
     if log.broken.is_set():
         logger.critical("stopped because the write-ahead log failed")
@@ -132,6 +148,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             data_dir=Path(args.data_dir),
             fsync=args.fsync,
             fsync_interval_seconds=args.fsync_interval,
+            segment_bytes=args.segment_bytes,
+            compact_after_segments=args.compact_after,
         )
         try:
             return asyncio.run(serve(config))

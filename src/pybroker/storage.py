@@ -5,7 +5,11 @@ Responsibility:
       each with checksums, in numbered segment files (ADR 0009).
     - fsync according to ``BrokerConfig.fsync``.
     - Recovery: replay the log at start-up to rebuild the queues; cut off a torn
-      last record, refuse to start on corruption anywhere else.
+      last record, refuse to start on corruption anywhere else; finish the
+      clean-up of a compaction the broker died in (ADR 0010).
+
+Compaction itself is in ``compaction.py``; this module only knows how its
+output is named and how to recover from it.
 
 Knows nothing about the network. Tested on its own with a temp directory.
 
@@ -40,7 +44,7 @@ import sys
 import time
 import zlib
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
@@ -295,8 +299,13 @@ class WriteAheadLog:
         segment_bytes: int,
         fsync: Callable[[int], None] = os.fsync,
         lock: DirectoryLock | None = None,
+        sealed: Sequence[SegmentFile] = (),
     ) -> None:
         self._dir = directory
+        # Sealed files, in log order: never written again, so compaction may
+        # rewrite them. Changed only on the event loop.
+        self._sealed: list[SegmentFile] = list(sealed)
+        self._seal_listeners: list[Callable[[], None]] = []
         self._lock = lock  # released by close()
         self._policy = policy
         self._fsync_interval = fsync_interval
@@ -324,6 +333,25 @@ class WriteAheadLog:
     def segment(self) -> int:
         """The number of the active segment."""
         return self._segment
+
+    @property
+    def directory(self) -> Path:
+        return self._dir
+
+    @property
+    def sealed(self) -> tuple[SegmentFile, ...]:
+        """The sealed segment files, oldest first."""
+        return tuple(self._sealed)
+
+    def on_seal(self, listener: Callable[[], None]) -> None:
+        """Call ``listener`` (on the event loop) each time a segment is sealed."""
+        self._seal_listeners.append(listener)
+
+    def replace_sealed(self, old: Sequence[SegmentFile], new: SegmentFile) -> None:
+        """Compaction replaced the files ``old``, the oldest sealed ones, by ``new``."""
+        if list(old) != self._sealed[: len(old)]:
+            raise ValueError("compacted files are not the oldest sealed files")
+        self._sealed[: len(old)] = [new]
 
     async def start(self) -> None:
         """Create the first segment and start the writer task."""
@@ -389,7 +417,14 @@ class WriteAheadLog:
                     continue
                 batch, upto = self._pending, self._appended
                 self._pending = []
+                active = self._segment
                 synced = await asyncio.to_thread(self._write_batch, batch)
+                if self._segment != active:
+                    self._sealed.append(
+                        SegmentFile(active, active, self._dir / segment_name(active))
+                    )
+                    for listener in self._seal_listeners:
+                        listener()
                 self._written = upto
                 if synced:
                     self._synced = upto
@@ -448,9 +483,9 @@ class WriteAheadLog:
         """Write one batch. Returns True if it is fsynced too."""
         data = b"".join(batch)
         if _failpoints.hit("wal.torn_write"):
-            _write_all(self._fd, data[: len(data) // 2])
+            write_all(self._fd, data[: len(data) // 2])
             _failpoints.crash("wal.torn_write")
-        _write_all(self._fd, data)
+        write_all(self._fd, data)
         self._size += len(data)
         if _failpoints.hit("wal.powerloss"):
             # What a power cut does: bytes the OS held but had not put on disk vanish.
@@ -480,7 +515,7 @@ class WriteAheadLog:
         path = self._dir / segment_name(self._segment)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND | _O_BINARY
         self._fd = os.open(path, flags, 0o644)
-        _write_all(self._fd, SEGMENT_HEADER)
+        write_all(self._fd, SEGMENT_HEADER)
         self._size = len(SEGMENT_HEADER)
         self._sync()
         fsync_directory(self._dir)  # so the new file's name survives a power loss
@@ -497,7 +532,7 @@ class WriteAheadLog:
             os.close(fd)
 
 
-def _write_all(fd: int, data: bytes) -> None:
+def write_all(fd: int, data: bytes) -> None:
     view = memoryview(data)
     while view:
         view = view[os.write(fd, view) :]
@@ -560,9 +595,108 @@ class DirectoryLock:
         os.close(fd)  # on POSIX, closing releases the flock
 
 
-# --- recovery -----------------------------------------------------------------------
+# --- segment files ------------------------------------------------------------------
 
-_SEGMENT_FILE = re.compile(r"^\d{20}" + re.escape(SEGMENT_SUFFIX) + "$")
+# "00000000000000000007.seg" holds segment 7. "00000000000000000001-00000000000000000007.seg"
+# is the output of compaction: everything still live from segments 1 to 7.
+_SEGMENT_FILE = re.compile(r"^(\d{20})(?:-(\d{20}))?" + re.escape(SEGMENT_SUFFIX) + "$")
+TEMPORARY_SUFFIX = ".tmp"
+
+
+def range_name(first: int, last: int) -> str:
+    return f"{first:020d}-{last:020d}{SEGMENT_SUFFIX}"
+
+
+@dataclass(frozen=True)
+class SegmentFile:
+    """One file of the log, covering segments ``first`` to ``last``."""
+
+    first: int
+    last: int
+    path: Path
+
+    def covers(self, other: SegmentFile) -> bool:
+        """True if ``other`` is a different file holding only segments this one covers."""
+        return other is not self and self.first <= other.first and other.last <= self.last
+
+
+def list_segment_files(directory: Path) -> tuple[list[SegmentFile], list[Path], list[Path]]:
+    """The segment files in ``directory`` in log order, leftover temporary files, others."""
+    segments, temporary, other = [], [], []
+    for path in directory.iterdir():
+        match = _SEGMENT_FILE.match(path.name)
+        if match:
+            first = int(match.group(1))
+            last = int(match.group(2) or first)
+            segments.append(SegmentFile(first, last, path))
+        elif path.name.endswith(TEMPORARY_SUFFIX):
+            temporary.append(path)
+        else:
+            other.append(path)
+    segments.sort(key=lambda f: (f.last, f.first))
+    return segments, temporary, other
+
+
+def superseded(files: list[SegmentFile]) -> list[SegmentFile]:
+    """Files made obsolete by a compacted file whose range covers theirs.
+
+    They are left behind only when the broker died after compaction committed
+    its output and before it deleted its inputs. Two files whose ranges overlap
+    without one covering the other cannot come from compaction: corruption.
+    """
+    result = []
+    for file in files:
+        for other in files:
+            if other.covers(file):
+                result.append(file)
+                break
+            if (
+                other is not file
+                and not file.covers(other)
+                and other.first <= file.last
+                and file.first <= other.last
+            ):
+                raise CorruptLogError(f"{file.path.name} and {other.path.name} overlap")
+    return result
+
+
+# --- replaying ----------------------------------------------------------------------
+
+
+class LogState:
+    """The live messages a sequence of records leaves: what recovery rebuilds,
+    and what compaction keeps."""
+
+    def __init__(self) -> None:
+        self.live: dict[str, AddRecord] = {}  # in log order
+        self.deliveries: dict[str, int] = {}
+
+    def apply(self, record: Record, where: str) -> None:
+        if isinstance(record, AddRecord):
+            if record.message_id in self.live:
+                raise CorruptLogError(f"{where}: message {record.message_id} added twice")
+            self.live[record.message_id] = record
+        elif isinstance(record, AckRecord):
+            if self.live.pop(record.message_id, None) is None:
+                # Its ADD was compacted away, or it was acked twice.
+                logger.debug("ACK for unknown message %s", record.message_id)
+            self.deliveries.pop(record.message_id, None)
+        elif record.message_id in self.live:
+            self.deliveries[record.message_id] = self.deliveries.get(record.message_id, 0) + 1
+
+    def messages(self) -> list[Message]:
+        return [
+            Message(
+                id=r.message_id,
+                queue=r.queue,
+                body=r.body,
+                attempt=self.deliveries.get(r.message_id, 0),
+            )
+            for r in self.live.values()
+        ]
+
+
+# --- recovery -----------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -573,68 +707,69 @@ class Recovery:
     # DELIVERED records, so delivery counts carry on after a restart.
     messages: list[Message]
     next_segment: int  # the number the new active segment gets
+    segments: list[SegmentFile]  # the files kept, all sealed now, in log order
     segments_read: int
     torn_bytes: int  # cut off the end of the last segment (0 after a clean stop)
 
 
 def recover(directory: Path) -> Recovery:
-    """Replay every segment in ``directory`` and repair a torn tail.
+    """Replay every segment in ``directory`` and repair what a crash left behind.
 
-    Raises CorruptLogError, changing nothing, if the log is damaged anywhere a
-    crash cannot explain. Blocking file work: run it before the event loop
-    serves anyone, or in a thread.
+    Repairs: a torn last record is cut off; files superseded by a compacted file
+    and temporary files of an unfinished compaction are deleted; files holding
+    no records are deleted. Raises CorruptLogError, changing nothing but
+    temporary files, if the log is damaged anywhere a crash cannot explain.
+    Blocking file work: run it before the event loop serves anyone, or in a thread.
     """
     directory.mkdir(parents=True, exist_ok=True)
-    numbers = sorted(int(p.name[:20]) for p in directory.iterdir() if _SEGMENT_FILE.match(p.name))
-    for path in directory.iterdir():
-        if not _SEGMENT_FILE.match(path.name):
-            logger.warning("ignoring unexpected file %s in the log directory", path.name)
+    files, temporary, other = list_segment_files(directory)
+    for path in other:
+        logger.warning("ignoring unexpected file %s in the log directory", path.name)
+    for path in temporary:
+        # Never part of the log: compaction died before its rename committed it.
+        logger.info("deleting %s, left by an unfinished compaction", path.name)
+        path.unlink()
+    obsolete = superseded(files)
+    kept = [f for f in files if f not in obsolete]
 
-    live: dict[str, AddRecord] = {}
-    attempts: dict[str, int] = {}
-    contents: list[tuple[Path, SegmentContents]] = []
+    state = LogState()
+    contents: list[tuple[SegmentFile, SegmentContents]] = []
     # Read everything first: corruption must stop start-up before anything is changed.
-    for index, number in enumerate(numbers):
-        path = directory / segment_name(number)
-        segment = read_segment(path, last=index == len(numbers) - 1)
-        contents.append((path, segment))
+    for index, file in enumerate(kept):
+        segment = read_segment(file.path, last=index == len(kept) - 1)
+        contents.append((file, segment))
         for record in segment.records:
-            if isinstance(record, AddRecord):
-                if record.message_id in live:
-                    raise CorruptLogError(f"{path.name}: message {record.message_id} added twice")
-                live[record.message_id] = record
-            elif isinstance(record, AckRecord):
-                if live.pop(record.message_id, None) is None:
-                    # Its ADD was compacted away, or it was acked twice.
-                    logger.debug("ACK for unknown message %s", record.message_id)
-                attempts.pop(record.message_id, None)
-            elif record.message_id in live:
-                attempts[record.message_id] = attempts.get(record.message_id, 0) + 1
+            state.apply(record, file.path.name)
 
+    for file in obsolete:
+        logger.info("deleting %s, already compacted into a newer file", file.path.name)
+        file.path.unlink()
     torn = 0
-    for path, segment in contents:
+    remaining = []
+    for file, segment in contents:
         if segment.torn_bytes:
             torn = segment.torn_bytes
             logger.warning(
                 "cut %d bytes of a torn record off the end of %s (the broker died writing it)",
                 segment.torn_bytes,
-                path.name,
+                file.path.name,
             )
-            _truncate(path, segment.valid_bytes)
-        if not segment.records:
+            _truncate(file.path, segment.valid_bytes)
+        if segment.records:
+            remaining.append(file)
+        else:
             # Only a header, or nothing: holds no history, so it can go.
-            path.unlink()
-            fsync_directory(directory)
+            file.path.unlink()
+    if obsolete or temporary or len(remaining) < len(kept):
+        fsync_directory(directory)
 
-    messages = [
-        Message(id=r.message_id, queue=r.queue, body=r.body, attempt=attempts.get(r.message_id, 0))
-        for r in live.values()
-    ]
-    logger.info("recovered %d messages from %d log segments", len(messages), len(numbers))
+    messages = state.messages()
+    logger.info("recovered %d messages from %d log segments", len(messages), len(kept))
     return Recovery(
         messages=messages,
-        next_segment=(numbers[-1] + 1) if numbers else 1,
-        segments_read=len(numbers),
+        next_segment=max((f.last for f in files), default=0) + 1,
+        segments=remaining,
+        segments_read=len(kept),
         torn_bytes=torn,
     )
 
@@ -672,6 +807,7 @@ async def open_log(
             segment_bytes=config.segment_bytes,
             fsync=fsync,
             lock=lock,
+            sealed=recovery.segments,
         )
         await log.start()
     except BaseException:

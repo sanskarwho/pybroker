@@ -15,6 +15,7 @@ the ``wal.powerloss`` failpoint simulates losing what was not fsynced.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import subprocess
@@ -23,9 +24,13 @@ import threading
 from collections.abc import Callable
 from pathlib import Path
 
-from pybroker._failpoints import ENVIRONMENT_VARIABLE
+from pybroker._failpoints import ENVIRONMENT_VARIABLE, EXIT_CODE
+from pybroker.client import Client, Message
+from pybroker.protocol import JsonValue
 
 START_TIMEOUT = 20.0
+TIMEOUT = 10.0
+MARKER = "marker"
 _LISTENING = re.compile(r"listening on \S+:(\d+)")
 
 
@@ -81,3 +86,34 @@ class BrokerProcess:
 
 
 StartBroker = Callable[..., BrokerProcess]
+
+
+# --- talking to it -----------------------------------------------------------------
+
+
+async def connect(broker: BrokerProcess) -> Client:
+    port = await asyncio.to_thread(broker.port)
+    return await Client.connect("127.0.0.1", port)
+
+
+async def recovered(broker: BrokerProcess, queue: str = "q") -> list[Message]:
+    """Everything waiting on ``queue`` after a restart, acked as it is read."""
+    messages = []
+    async with await connect(broker) as client:
+        await client.publish(queue, MARKER)
+        subscription = await client.subscribe(queue)
+        async with asyncio.timeout(TIMEOUT):
+            async for message in subscription:
+                await message.ack()
+                if message.body == MARKER:
+                    break
+                messages.append(message)
+    return messages
+
+
+def bodies(messages: list[Message]) -> list[JsonValue]:
+    return [m.body for m in messages]
+
+
+async def died_at_failpoint(broker: BrokerProcess) -> None:
+    assert await asyncio.to_thread(broker.exit_code) == EXIT_CODE, broker.output

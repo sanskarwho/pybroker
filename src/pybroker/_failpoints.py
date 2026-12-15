@@ -16,6 +16,10 @@ Points:
     wal.torn_write       the writer wrote half of a batch (a torn record)
     wal.powerloss        the writer wrote a batch, then everything not yet
                          fsynced vanishes, as in a power cut
+    compact.torn_temporary   compaction wrote half of its temporary file
+    compact.before_commit    temporary file fsynced, not yet renamed
+    compact.after_commit     renamed (committed), no input deleted yet
+    compact.while_deleting   the first input deleted, the others not
 """
 
 from __future__ import annotations
