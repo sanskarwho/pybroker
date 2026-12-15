@@ -38,10 +38,10 @@ import os
 import ssl
 import uuid
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Coroutine, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from pybroker import _failpoints
 from pybroker.compaction import Compactor, live_records
@@ -90,6 +90,8 @@ CHUNK_BYTES = 1024 * 1024
 # A follower further behind than this is cut off. It starts again from a snapshot, rather
 # than making the primary remember everything it has missed.
 MAX_BACKLOG_BYTES = 256 * 1024 * 1024
+# How much a follower reads ahead of its disk before it stops reading.
+MAX_UNSYNCED_BYTES = 16 * 1024 * 1024
 _MAX_STREAM_FRAME = MAX_RECORD_BYTES + CHUNK_BYTES
 _RECONNECT_SECONDS = (0.2, 0.5, 1.0, 2.0, 5.0)
 
@@ -312,22 +314,14 @@ class ReplicationHub:
         # No await between these lines: what is not in the snapshot will be in the backlog.
         snapshot, seq = self._state.copy(), self._seq
         self._followers.add(follower)
-        tasks = [
-            asyncio.create_task(self._send(connection, follower, snapshot, seq)),
-            asyncio.create_task(self._read_acks(reader, follower)),
-        ]
+        sending = self._send(connection, follower, snapshot, seq)
         del snapshot  # it can be large, and only the sender needs it
         try:
-            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                task.result()
+            await _until_one_fails(sending, self._read_acks(reader, follower))
         except (OSError, ProtocolError) as exc:  # OSError includes TimeoutError
             logger.warning("lost a follower: %s", exc or type(exc).__name__)
         finally:
             self._followers.discard(follower)
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _send(
         self, connection: FrameSender, follower: _Follower, snapshot: LogState, seq: int
@@ -367,6 +361,19 @@ class ReplicationHub:
                 logger.info("a follower is in sync")
             follower.acked = int.from_bytes(body[1:], "big")
             self._release()
+
+
+async def _until_one_fails(*loops: Coroutine[Any, Any, None]) -> None:
+    """Run endless loops side by side. When one raises, stop the others and raise that."""
+    tasks = [asyncio.create_task(loop) for loop in loops]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def _pack(seq: int) -> bytes:
@@ -595,7 +602,12 @@ class Follower:
         snapshot: SegmentFile,
         seq: int,
     ) -> None:
-        """Append what the primary appends, and say so once it is on disk."""
+        """Append what the primary appends, and say so once it is on disk.
+
+        Two loops, because records must go on being appended while an fsync runs: the
+        next fsync then covers all of them. With one loop, each frame would wait for an
+        fsync of its own, and the primary would be held to that rate.
+        """
         config = self._config
         log = WriteAheadLog(
             self._wal,
@@ -612,18 +624,36 @@ class Follower:
             self._in_sync = True
             if self._on_sync is not None:
                 self._on_sync()
-            while True:
-                writer.write(encode_frame(b"A" + _pack(seq)))
-                await writer.drain()
-                body = await self._frame(reader, b"RP")
-                if body[:1] == b"P":
-                    continue
-                for record in _records(body[9:]):
-                    mine = log.append(record)
-                # Records that arrive during this wait are sent as one frame, so a busy
-                # primary shares one fsync here between many publishes.
-                await log.wait(mine)
-                seq = int.from_bytes(body[1:9], "big")
+            # The last record appended, by its number in this log and in the primary's.
+            last = (0, seq)
+            answer = asyncio.Event()
+            answer.set()  # the snapshot is acknowledged first
+
+            async def receive() -> None:
+                nonlocal last
+                unsynced = 0
+                while True:
+                    body = await self._frame(reader, b"RP")
+                    if body[:1] == b"R":
+                        for record in _records(body[9:]):
+                            mine = log.append(record)
+                        last = (mine, int.from_bytes(body[1:9], "big"))
+                        unsynced += len(body)
+                        if unsynced > MAX_UNSYNCED_BYTES:
+                            await log.wait(mine)
+                            unsynced = 0
+                    answer.set()  # a ping is answered too
+
+            async def acknowledge() -> None:
+                while True:
+                    await answer.wait()
+                    answer.clear()
+                    mine, theirs = last
+                    await log.wait(mine)
+                    writer.write(encode_frame(b"A" + _pack(theirs)))
+                    await writer.drain()
+
+            await _until_one_fails(receive(), acknowledge())
         finally:
             await compactor.close()
             await log.close()

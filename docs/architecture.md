@@ -471,8 +471,8 @@ producer <-----OK-----  +  <------A: sequence no.----+
 
 The log calls the `ReplicationHub` for each record it appends, and the hub queues it for each follower. The
 broker writes through a `ReplicatedLog`, whose `write` returns only when the record is on this disk and on those
-of `--replicas N` followers. While a follower waits for its fsync, new records pile up and go out as one
-frame, so group commit works across the network too.
+of `--replicas N` followers. A follower goes on appending while its fsync runs, and acknowledges separately, so
+one fsync there covers many publishes: group commit works across the network too.
 
 A snapshot must match one exact position in the log. The hub keeps a `LogState` (the structure recovery and
 compaction use) up to date with every record, and copies it between two events on the event loop.

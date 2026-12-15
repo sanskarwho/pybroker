@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
+import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
@@ -15,7 +17,14 @@ from pybroker.cli import EXIT_OK, EXIT_REFUSED, follow, main, serve
 from pybroker.client import BrokerError, Client, CommandTimeoutError
 from pybroker.compaction import live_records
 from pybroker.config import BrokerConfig
-from pybroker.protocol import ProtocolError, Replicate
+from pybroker.protocol import (
+    Ok,
+    ProtocolError,
+    Replicate,
+    encode_frame,
+    encode_reply,
+    read_frame,
+)
 from pybroker.replication import (
     Identity,
     ReplicationHub,
@@ -36,6 +45,8 @@ from pybroker.storage import (
     CorruptLogError,
     DeliveredRecord,
     LogState,
+    WriteAheadLog,
+    encode_record,
     recover,
 )
 from test_cli import Running
@@ -214,6 +225,49 @@ async def test_a_publish_waits_for_the_follower_s_disk(
         assert not publishing.done()  # it is on the primary's disk, and that is not enough
         held.set()
         await publishing
+
+
+async def test_records_in_separate_frames_share_an_fsync(
+    copy: BrokerConfig, started: list[Running | Following], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scripted primary sends 30 records in 30 frames. One fsync for each would hold a
+    busy primary to the speed of the follower's disk."""
+    fsyncs = 0
+    acked = 0
+
+    def slow_fsync(fd: int) -> None:
+        nonlocal fsyncs
+        fsyncs += 1
+        time.sleep(0.02)
+
+    async def primary(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal acked
+
+        def send(body: bytes) -> None:
+            writer.write(encode_frame(body))
+
+        for rid in (0, 1):  # HELLO and REPLICATE
+            await read_frame(reader)
+            send(encode_reply(Ok(rid=rid)))
+        send(b"H" + json.dumps({"cluster": "c", "term": 1}).encode())
+        send(b"E" + (0).to_bytes(8, "big"))
+        for n in range(1, 31):
+            send(b"R" + n.to_bytes(8, "big") + encode_record(AddRecord(f"m{n}", "q", n)))
+        while body := await read_frame(reader):
+            assert acked <= int.from_bytes(body[1:], "big")
+            acked = int.from_bytes(body[1:], "big")
+        writer.close()
+
+    monkeypatch.setattr(
+        replication, "WriteAheadLog", functools.partial(WriteAheadLog, fsync=slow_fsync)
+    )
+    async with await asyncio.start_server(primary, "127.0.0.1", 0) as server:
+        follower = Following(copy, server.sockets[0].getsockname()[1])
+        started.append(follower)
+        await until(lambda: acked == 30)
+        assert fsyncs <= 8
+        await follower.stopped()
+    assert stored(copy) == list(range(1, 31))
 
 
 async def test_a_publish_caught_by_a_lost_follower_waits_for_it_to_return(
