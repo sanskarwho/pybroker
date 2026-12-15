@@ -1,10 +1,7 @@
 # Architecture
 
-Status: **in progress.** The wire protocol, the network server, the router, the queues, the
-dispatcher, the write-ahead log with compaction and the client library are built, and
-`pybroker serve` runs a durable broker that retries and dead-letters failed messages
-and refuses publishes when it is full. Update this file as each piece
-lands, and record any changed decision as an ADR in `docs/decisions/`.
+Status: everything described here is built. When something changes, update this file, and record any
+changed decision as an ADR in `docs/decisions/`.
 
 ## Components
 
@@ -17,6 +14,8 @@ lands, and record any changed decision as an ADR in `docs/decisions/`.
 | Queues | Hold waiting and in-flight messages | router, storage, dispatcher |
 | Storage | Write-ahead log, recovery, compaction | command handler, `serve` |
 | Dispatcher | Delivers, tracks acks and ack timeouts, retries, dead letters | queues, server |
+| Replication | Copies the log to followers, or follows a primary | storage, server |
+| Stats | Counts events and formats them | command handler |
 | Client library | What applications import: publish, subscribe, ack | the broker, over the network |
 
 ## Network server
@@ -665,4 +664,3 @@ The benchmark numbers in the README must always state which policy was used.
 - De-duplication window for producer-supplied message ids. The protocol already accepts an
   optional `id` on `PUBLISH` ([ADR 0002](decisions/0002-wire-protocol-v1.md)); the broker does
   not use it yet.
-- Whether consumers pull or the broker pushes (draft assumes push with a prefetch limit).
