@@ -28,6 +28,7 @@ from pybroker.protocol import (
     ProtocolError,
     Publish,
     PublishTopic,
+    Replicate,
     Reply,
     Stats,
     Subscribe,
@@ -71,6 +72,18 @@ class CommandHandler(Protocol):
         ...
 
 
+class FollowerHandler(Protocol):
+    """What the server hands a follower's connection to. ``ReplicationHub`` fits it."""
+
+    def accept(self, command: Replicate) -> Ok:
+        """Check the follower, or raise a fatal ProtocolError."""
+        ...
+
+    async def serve(self, connection: Connection, reader: asyncio.StreamReader) -> None:
+        """Take over the connection, after the OK, until it ends."""
+        ...
+
+
 class _HandlerError(Exception):
     """The CommandHandler raised. The original exception is the cause."""
 
@@ -89,10 +102,14 @@ class Connection:
         Returning does not mean the client received it, only that it was handed to
         the network. Raises ConnectionError if the connection is already closed.
         """
+        await self.send_frame(encode_reply(reply))
+
+    async def send_frame(self, body: bytes) -> None:
+        """``send``, for a body that is already encoded."""
         async with self._send_lock:
             if self._writer.is_closing():
                 raise ConnectionResetError("connection is closed")
-            self._writer.write(encode_frame(encode_reply(reply)))
+            self._writer.write(encode_frame(body))
             await self._writer.drain()
 
     def close(self) -> None:
@@ -110,8 +127,14 @@ class Connection:
 class Server:
     """Accepts clients and runs one read-handle-reply loop for each."""
 
-    def __init__(self, config: BrokerConfig, handler: CommandHandler) -> None:
+    def __init__(
+        self,
+        config: BrokerConfig,
+        handler: CommandHandler,
+        followers: FollowerHandler | None = None,
+    ) -> None:
         self._config = config
+        self._followers = followers
         self._handler = handler
         self._server: asyncio.Server | None = None
         self._tasks: set[asyncio.Task[None]] = set()
@@ -204,6 +227,16 @@ class Server:
             )
         return Ok(rid=command.rid, version=command.version)
 
+    def _accept_follower(self, command: Replicate) -> Ok:
+        if self._followers is None:
+            raise ProtocolError(
+                "REPLICATION_OFF",
+                "this broker was started without --replicas",
+                fatal=True,
+                rid=command.rid,
+            )
+        return self._followers.accept(command)
+
     async def _read_command(
         self, reader: asyncio.StreamReader, hello_deadline: float | None
     ) -> bytes | None:
@@ -251,11 +284,18 @@ class Server:
                 if isinstance(command, Hello):
                     reply = self._greet(command)
                     hello_deadline = None
+                elif isinstance(command, Replicate):
+                    reply = self._accept_follower(command)
             except ProtocolError as exc:
                 if exc.code == "AUTH_FAILED":
                     logger.warning("refusing %s: no valid token", connection.peer)
                 reply = Err.from_error(exc)
             else:
+                if isinstance(command, Replicate):
+                    assert self._followers is not None  # or it was not accepted
+                    await connection.send(reply)
+                    await self._followers.serve(connection, reader)
+                    return False
                 if not isinstance(command, Hello):
                     try:
                         reply = await self._handler.handle(connection, command)

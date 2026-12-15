@@ -256,7 +256,22 @@ class Stats:
     rid: int
 
 
-Command: TypeAlias = Hello | Publish | Subscribe | Ack | Nack | PublishTopic | Bind | Unbind | Stats
+@dataclass(frozen=True)
+class Replicate:
+    """Sent by a follower broker. After the OK the connection carries the log instead of
+    commands (see ``replication.py``).
+
+    ``cluster`` and ``term`` say which log the follower has a copy of, if any.
+    """
+
+    rid: int
+    cluster: str | None = None
+    term: int = 0
+
+
+Command: TypeAlias = (
+    Hello | Publish | Subscribe | Ack | Nack | PublishTopic | Bind | Unbind | Stats | Replicate
+)
 
 
 # These are by the broker
@@ -552,6 +567,15 @@ def _decode_stats(obj: dict[str, Any]) -> Stats:
     return Stats(rid=_rid(obj))
 
 
+def _decode_replicate(obj: dict[str, Any]) -> Replicate:
+    _check_keys(obj, "REPLICATE", {"rid", "term"}, {"cluster"})
+    return Replicate(
+        rid=_rid(obj),
+        cluster=_name(obj, "cluster") if "cluster" in obj else None,
+        term=_int(obj, "term", minimum=0, maximum=MAX_RID),
+    )
+
+
 _COMMAND_DECODERS: dict[str, Callable[[dict[str, Any]], Command]] = {
     "HELLO": _decode_hello,
     "PUBLISH": _decode_publish,
@@ -562,6 +586,7 @@ _COMMAND_DECODERS: dict[str, Callable[[dict[str, Any]], Command]] = {
     "BIND": _decode_bind,
     "UNBIND": _decode_unbind,
     "STATS": _decode_stats,
+    "REPLICATE": _decode_replicate,
 }
 
 
@@ -632,6 +657,10 @@ def encode_command(command: Command) -> bytes:
             }
         case Stats():
             obj = {"cmd": "STATS", "rid": command.rid}
+        case Replicate():
+            obj = {"cmd": "REPLICATE", "rid": command.rid, "term": command.term}
+            if command.cluster is not None:
+                obj["cluster"] = command.cluster
         case _:
             assert_never(command)
     return _dumps(obj)

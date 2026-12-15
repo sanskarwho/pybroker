@@ -459,6 +459,47 @@ got an `OK` and was not acked is still there and no acked message came back.
 `tests/test_compaction.py` checks that compacting never changes what recovery returns, for random
 histories.
 
+## Replication
+
+Built in `src/pybroker/replication.py`; the decisions are in [ADR 0017](decisions/0017-replication.md).
+
+```
+producer --PUBLISH--> primary --R: log records--> follower
+                        | fsync                      | fsync
+producer <-----OK-----  +  <------A: sequence no.----+
+```
+
+The log calls the `ReplicationHub` for each record it appends, and the hub queues it for each follower. The
+broker writes through a `ReplicatedLog`, whose `write` returns only when the record is on this disk and on those
+of `--replicas N` followers. While a follower waits for its fsync, new records pile up and go out as one
+frame, so group commit works across the network too.
+
+A snapshot must match one exact position in the log. The hub keeps a `LogState` (the structure recovery and
+compaction use) up to date with every record, and copies it between two events on the event loop.
+
+To fail over:
+
+1. Make sure the old primary is stopped. This is the step that only a person can do.
+2. Start the follower without `--follow`. It recovers its log, adds one to the term and serves clients.
+3. Point the clients at it.
+4. Start the old primary with `--follow` and the new address. Whatever it had not replicated is discarded;
+   with `--replicas 1` or more, no producer had an `OK` for any of it.
+
+| Crash happens... | Result |
+|---|---|
+| Primary, before a follower has the record | No `OK` was sent. The message may be lost or stored, as with any crash |
+| Primary, after the `OK` | Every confirmed message is on the follower |
+| Primary, after the `OK` for an `ACK` that had not been sent yet | The message is delivered again after a failover |
+| Follower, while following | The primary refuses publishes until one is in sync again |
+| Follower, while receiving a snapshot | It still has its old log, whole, and starts again |
+| Follower, between the rename and deleting the old files | It has the new log; recovery deletes the old files |
+
+`tests/crash/test_crash_replication.py` kills a follower at both of the last two steps. It also kills a primary
+under load, promotes its follower, and lets the old primary rejoin, over and over.
+
+Known gaps: failover is manual; a reconnect copies everything again; two brokers promoted by mistake are not
+detected.
+
 ## Client library
 
 Built in `src/pybroker/client.py`. One `Client` is one connection, used for publishing,

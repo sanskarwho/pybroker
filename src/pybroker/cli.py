@@ -5,7 +5,8 @@ recovered messages back on their queues, and only then start listening. A
 client can never see a half-recovered broker.
 
 Exit codes: 0 after a clean stop, 1 if the write-ahead log failed while
-running, 2 if the broker refused to start (corrupt log, directory in use).
+running, 2 if the broker refused to start (corrupt log, directory in use,
+not allowed to follow or to take over).
 ``stats`` exits with 1 if it cannot get an answer.
 """
 
@@ -25,16 +26,24 @@ from typing import get_args
 
 from pybroker import __version__
 from pybroker.backpressure import Limits
-from pybroker.broker import Broker
+from pybroker.broker import Broker, Log
 from pybroker.client import Client, ClientError
 from pybroker.compaction import Compactor
 from pybroker.config import BrokerConfig, FsyncPolicy
+from pybroker.replication import (
+    IDENTITY_FILE,
+    Follower,
+    ReplicatedLog,
+    ReplicationHub,
+    ReplicationRefusedError,
+    become_primary,
+)
 from pybroker.retries import RetryPolicy
 from pybroker.router import Router
 from pybroker.security import client_tls, read_token, server_tls
 from pybroker.server import Server
 from pybroker.stats import format_stats
-from pybroker.storage import CorruptLogError, DataDirectoryLockedError, open_log
+from pybroker.storage import CorruptLogError, DataDirectoryLockedError, StorageError, open_log
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +113,24 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=_DEFAULTS.retry_max_seconds,
         help="longest wait before a retry, in seconds (default: %(default)s)",
+    )
+    serve_parser.add_argument(
+        "--replicas",
+        type=int,
+        metavar="N",
+        help="accept followers, and confirm a publish only once N of them have it on disk",
+    )
+    serve_parser.add_argument(
+        "--follow",
+        type=_address,
+        metavar="HOST:PORT",
+        help="do not serve clients, but keep a copy of this primary's log",
+    )
+    serve_parser.add_argument(
+        "--follow-tls-ca",
+        type=Path,
+        metavar="FILE",
+        help="with --follow: connect with TLS and trust this certificate",
     )
     serve_parser.add_argument(
         "--max-connections",
@@ -196,9 +223,22 @@ async def serve(
         return EXIT_REFUSED
     compactor = Compactor(log, min_files=config.compact_after_segments)
     try:
-        broker = Broker(config, log)
+        hub = None
+        broker_log: Log = log
+        if config.replicas is not None or (config.data_dir / IDENTITY_FILE).exists():
+            # Also without --replicas: a follower started this way has been promoted.
+            try:
+                identity = become_primary(config.data_dir)
+            except ReplicationRefusedError as exc:
+                logger.error("refusing to start: %s", exc)
+                return EXIT_REFUSED
+            if config.replicas is not None:
+                hub = ReplicationHub(identity, recovery.state, config.replicas)
+                broker_log = ReplicatedLog(log, hub)
+        broker = Broker(config, broker_log, hub)
         broker.restore(recovery.messages, recovery.bindings)
-        server = Server(config, broker)
+        del recovery  # or every recovered message would stay in memory until the end
+        server = Server(config, broker, hub)
         await server.start()
         try:
             if on_ready is not None:
@@ -217,12 +257,46 @@ async def serve(
     return EXIT_OK
 
 
-async def _until_stopped(stop: asyncio.Event, broken: asyncio.Event) -> None:
-    loop = asyncio.get_running_loop()
+async def follow(
+    config: BrokerConfig,
+    host: str,
+    port: int,
+    *,
+    tls: ssl.SSLContext | None = None,
+    stop: asyncio.Event | None = None,
+    on_sync: Callable[[], None] | None = None,
+) -> int:
+    """Copy the log of the primary at ``host:port`` until stopped. Returns an exit code."""
+    stop = stop or asyncio.Event()
+    _stop_on_sigterm(stop)
     try:
-        loop.add_signal_handler(signal.SIGTERM, stop.set)
+        await Follower(config, host, port, tls=tls, on_sync=on_sync).run(stop)
+    except (DataDirectoryLockedError, ReplicationRefusedError) as exc:
+        logger.error("refusing to follow: %s", exc)
+        return EXIT_REFUSED
+    except StorageError as exc:
+        logger.critical("stopped following: %s", exc)
+        return EXIT_LOG_FAILED
+    logger.info("stopped cleanly")
+    return EXIT_OK
+
+
+def _address(text: str) -> tuple[str, int]:
+    host, separator, port = text.rpartition(":")
+    if not separator or not host or not port.isdigit():
+        raise argparse.ArgumentTypeError(f"{text!r} is not HOST:PORT")
+    return host.strip("[]"), int(port)
+
+
+def _stop_on_sigterm(stop: asyncio.Event) -> None:
+    try:
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
     except (NotImplementedError, AttributeError):
         pass  # Windows: no SIGTERM handlers; Ctrl+C still works through asyncio.run
+
+
+async def _until_stopped(stop: asyncio.Event, broken: asyncio.Event) -> None:
+    _stop_on_sigterm(stop)
     waits = [asyncio.create_task(stop.wait()), asyncio.create_task(broken.wait())]
     try:
         await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
@@ -271,8 +345,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             server_tls(args.tls_cert, args.tls_key)  # fail now, not once it is running
         elif getattr(args, "tls_key", None) is not None:
             raise ValueError("--tls-key needs --tls-cert")
-        if getattr(args, "tls_ca", None) is not None:
-            client_tls(args.tls_ca)
+        for authority in ("tls_ca", "follow_tls_ca"):
+            if getattr(args, authority, None) is not None:
+                client_tls(getattr(args, authority))
     except (OSError, ValueError) as exc:  # ssl.SSLError is an OSError
         parser.error(f"security settings: {exc}")
 
@@ -292,6 +367,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_delivery_attempts=args.max_attempts,
             retry_base_seconds=args.retry_base,
             retry_max_seconds=args.retry_max,
+            replicas=args.replicas,
             max_queues=args.max_queues,
             auth_token=token,
             tls_certificate=args.tls_cert,
@@ -310,7 +386,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         except ValueError as exc:
             parser.error(str(exc))
+        if args.replicas is not None and args.replicas < 0:
+            parser.error("--replicas must be at least 0")
+        if args.follow is not None and args.replicas is not None:
+            parser.error("--follow and --replicas cannot be combined: a follower has no followers")
+        if args.follow_tls_ca is not None and args.follow is None:
+            parser.error("--follow-tls-ca needs --follow")
         try:
+            if args.follow is not None:
+                tls = client_tls(args.follow_tls_ca) if args.follow_tls_ca else None
+                return asyncio.run(follow(config, *args.follow, tls=tls))
             return asyncio.run(serve(config))
         except KeyboardInterrupt:
             # asyncio.run has cancelled serve(), whose finally blocks closed the

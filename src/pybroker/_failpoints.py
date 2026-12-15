@@ -22,6 +22,8 @@ Points:
     compact.before_commit    temporary file fsynced, not yet renamed
     compact.after_commit     renamed (committed), no input deleted yet
     compact.while_deleting   the first input deleted, the others not
+    follower.before_commit   snapshot fsynced, not yet renamed
+    follower.after_commit    snapshot renamed, the old log not yet deleted
 """
 
 from __future__ import annotations

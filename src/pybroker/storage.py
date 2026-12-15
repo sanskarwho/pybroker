@@ -45,7 +45,7 @@ import time
 import zlib
 from collections import deque
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from pathlib import Path
 from typing import TypeAlias
@@ -410,6 +410,7 @@ class WriteAheadLog:
         # rewrite them. Changed only on the event loop.
         self._sealed: list[SegmentFile] = list(sealed)
         self._seal_listeners: list[Callable[[], None]] = []
+        self._append_listeners: list[Callable[[int, Record, bytes], None]] = []
         self._lock = lock  # released by close()
         self._policy = policy
         self._fsync_interval = fsync_interval
@@ -457,6 +458,10 @@ class WriteAheadLog:
             raise ValueError("compacted files are not the oldest sealed files")
         self._sealed[: len(old)] = [new]
 
+    def on_append(self, listener: Callable[[int, Record, bytes], None]) -> None:
+        """Call ``listener`` with each record appended, its sequence number and its bytes."""
+        self._append_listeners.append(listener)
+
     async def start(self) -> None:
         """Create the first segment and start the writer task."""
         await asyncio.to_thread(self._open_segment)
@@ -469,8 +474,11 @@ class WriteAheadLog:
             raise StorageError(str(self._error))
         if self._closing:
             raise StorageError("the write-ahead log is closed")
-        self._pending.append(encode_record(record))
+        data = encode_record(record)
+        self._pending.append(data)
         self._appended += 1
+        for listener in self._append_listeners:
+            listener(self._appended, record, data)
         self._wake.set()
         return self._appended
 
@@ -818,6 +826,14 @@ class LogState:
         elif record.message_id in self.live:
             self.deliveries[record.message_id] = self.deliveries.get(record.message_id, 0) + 1
 
+    def copy(self) -> LogState:
+        """A copy that later records do not change. Shares the (immutable) records."""
+        other = LogState()
+        other.live = dict(self.live)
+        other.deliveries = dict(self.deliveries)
+        other.bindings = dict(self.bindings)
+        return other
+
     def messages(self) -> list[Message]:
         return [
             Message(
@@ -847,6 +863,7 @@ class Recovery:
     segments_read: int
     torn_bytes: int  # cut off the end of the last segment (0 after a clean stop)
     bindings: tuple[tuple[str, str], ...] = ()  # (queue, pattern), oldest first
+    state: LogState = field(default_factory=LogState, repr=False, compare=False)
 
 
 def recover(directory: Path) -> Recovery:
@@ -909,6 +926,7 @@ def recover(directory: Path) -> Recovery:
         segments_read=len(kept),
         torn_bytes=torn,
         bindings=tuple(state.bindings),
+        state=state,
     )
 
 

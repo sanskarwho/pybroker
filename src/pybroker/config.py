@@ -42,6 +42,10 @@ class BrokerConfig:
     # Compaction rewrites the sealed segments into one file once there are this many
     # sealed files. 0 turns compaction off.
     compact_after_segments: int = 4
+    # Replication (ADR 0017): let followers copy the log, and require this many of them to
+    # have a message on disk before its OK. 0 lets them follow without waiting for them.
+    # None turns replication off.
+    replicas: int | None = None
     # How long a consumer may hold a message before the broker takes it back. Must
     # cover its whole prefetch: the last of 10 buffered messages waits for the other 9.
     ack_timeout_seconds: float = 30.0
