@@ -49,12 +49,13 @@ sends half a frame and stalls keeps its connection open.
 Built in `src/pybroker/router.py`. It decides which queues a
 message goes to and remembers which queue names exist. It holds no messages.
 
-- `route(routing_key)` is for `PUBLISH`. With direct routing the key is the queue name, so it
-  returns one name, `("emails",)`. It returns a tuple so that topic routing can later fan out to
-  several queues without changing callers.
+- `route(routing_key)` is for `PUBLISH`. The key is the queue name, so it returns one name,
+  `("emails",)`.
+- `match(topic)` is for `PUBLISH_TOPIC`. It returns every queue bound to a pattern that matches, each
+  once. `bind` and `unbind` change the bindings. See [Topics](#topics-and-consumer-groups).
 - `declare(name)` is for `SUBSCRIBE`, which always reads from exactly one queue.
-- `restore(names)` is for start-up: the write-ahead log replay hands it every queue that still
-  holds messages.
+- `restore(names, bindings)` is for start-up: the write-ahead log replay hands it every queue that
+  still holds messages, and the bindings.
 
 Unknown queues are created on first use, up to `BrokerConfig.max_queues`
 ([ADR 0004](decisions/0004-create-queues-on-first-use.md)). Past the cap, a new name raises
@@ -68,10 +69,34 @@ Unknown queues are created on first use, up to `BrokerConfig.max_queues`
 | Synchronous, no locks | No `await` between "is it new?" and "add it", so two tasks cannot both pass the cap | Must stay free of I/O; anything slow belongs elsewhere |
 | Names not re-validated | `protocol.py` already checks them | The router trusts its callers |
 
-**If the broker crashes**, the router's set of names is lost, and that is fine because it is not
-the source of truth. Queues that held messages are rebuilt from the log through `restore`. Empty
+**If the broker crashes**, the router's names and bindings are lost, and that is fine because it is
+not the source of truth: the log is. Queues that held messages are rebuilt from the log through `restore`. Empty
 queues disappear and are recreated by the next command that names them. If the crash comes after
 a new name was added but before its message was stored, the producer never saw `OK` and retries.
+
+### Topics and consumer groups
+
+Decided in [ADR 0014](decisions/0014-topics-and-consumer-groups.md). `src/pybroker/topics.py` matches
+a topic against a pattern.
+
+```
+                                  +-- orders.* --> queue "billing" --> worker 1 or worker 2
+PUBLISH_TOPIC "orders.created" ---+
+                                  +-- # ---------> queue "audit" ----> the audit log writer
+```
+
+A consumer group is a queue. Every group gets its own copy, with its own id, and the members of a
+group share it. Retries, dead letters and limits then work for each group separately.
+
+The copies are one `FANOUT` record in the log:
+
+| Crash happens... | After a restart |
+|---|---|
+| Before or during the write of the `FANOUT` record | No queue has the message; the producer saw no `OK` |
+| After it, before the `OK` | Every bound queue has it; a retry makes duplicates |
+| After the `OK` for a `BIND` | The binding is still there |
+
+`tests/crash/test_crash_topics.py` has a test for each row.
 
 ## Queues
 
@@ -123,11 +148,13 @@ with. For each command it calls the router and then the dispatcher:
 | Command | Does | Reply |
 |---|---|---|
 | `PUBLISH` | Reserve room (`limits.reserve`), `router.route`, give the message a new id, write `ADD` and wait, `dispatcher.publish` | `OK` with the id |
+| `PUBLISH_TOPIC` | `router.match`, reserve room for every copy or none, write `FANOUT` and wait, `dispatcher.publish` each copy | `OK` with the number of copies |
+| `BIND`, `UNBIND` | Change the router, write the record and wait | `OK` |
 | `SUBSCRIBE` | `router.declare`, `dispatcher.subscribe` | `OK` |
 | `ACK` | `dispatcher.ack`, write `ACK` and wait | `OK` |
 | `NACK` | `dispatcher.nack`; without requeue, wait for the `MOVE` (or `ACK`) record | `OK` |
 
-`QueueLimitError`, `QueueFullError` and `UnknownMessageError` become a non-fatal `ERR` with the command's `rid`.
+`QueueLimitError`, `BindingLimitError`, `QueueFullError` and `UnknownMessageError` become a non-fatal `ERR` with the command's `rid`.
 They are raised before anything is stored, so "failed" is the whole truth and the connection
 carries on. Any other exception, including a failed log (`StorageError`), propagates, so the
 server closes the connection without a reply.
@@ -320,6 +347,8 @@ when one is full and on every start. Each record is:
 | `ADD` | `id`, `queue`, `body`, and `due` if delayed | `PUBLISH`, before the message is queued and before `OK` | per the fsync policy |
 | `ACK` | `id` | `ACK`, or `NACK` without requeue on a dead-letter queue, after the dispatcher accepted it, before `OK` | per the fsync policy |
 | `DELIVERED` | `id` | each time the message is sent to a consumer | no: best effort |
+| `FANOUT` | `topic`, `body`, `copies` (id to queue) | `PUBLISH_TOPIC`, before any copy is queued and before `OK` | per the fsync policy |
+| `BIND`, `UNBIND` | `queue`, `pattern` | before their `OK` | per the fsync policy |
 | `MOVE` | `id`, `queue` | the message goes to its dead-letter queue | only for `NACK` without requeue, before `OK` |
 
 **How a record becomes durable.** `append` runs on the event loop: it encodes the record, adds it

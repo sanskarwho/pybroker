@@ -62,6 +62,7 @@ from pybroker.protocol import (
     MAX_DELAY_MS,
     PROTOCOL_VERSION,
     Ack,
+    Bind,
     Command,
     Deliver,
     Err,
@@ -71,8 +72,10 @@ from pybroker.protocol import (
     Ok,
     ProtocolError,
     Publish,
+    PublishTopic,
     Reply,
     Subscribe,
+    Unbind,
     decode_reply,
     encode_command,
     encode_frame,
@@ -233,6 +236,38 @@ class Client:
             self._shut("the broker's OK for PUBLISH had no message id", clean=False)
             raise OutcomeUnknownError("the broker's OK for PUBLISH had no message id")
         return ok.id
+
+    async def publish_topic(self, topic: str, body: JsonValue, *, delay: float = 0) -> int:
+        """Store a copy of ``body`` on every queue bound to a pattern matching ``topic``.
+
+        Returns how many queues that was. Zero means that nobody has asked for this
+        topic, and the message is gone. All copies are stored or none: if one of the
+        queues is full, this raises QueueFullError and the others get nothing.
+        Other errors and ``delay`` are as for ``publish``.
+        """
+        delay_ms = _milliseconds(delay)
+        ok = await self._call(
+            PublishTopic(rid=self._next_rid(), topic=topic, body=body, delay_ms=delay_ms)
+        )
+        if ok.queues is None:
+            self._shut("the broker's OK for PUBLISH_TOPIC had no queue count", clean=False)
+            raise OutcomeUnknownError("the broker's OK for PUBLISH_TOPIC had no queue count")
+        return ok.queues
+
+    async def bind(self, queue: str, pattern: str) -> None:
+        """From now on, copy messages to ``queue`` if their topic matches ``pattern``.
+
+        Topics are words joined by dots. In a pattern, ``*`` stands for one word and
+        ``#`` for any number of words. The queue is created if needed, the binding
+        lasts until ``unbind``, even if the broker restarts, and binding twice is
+        harmless. Consumers that share a queue share its messages; a group that should
+        see every message needs a queue of its own.
+        """
+        await self._call(Bind(rid=self._next_rid(), queue=queue, pattern=pattern))
+
+    async def unbind(self, queue: str, pattern: str) -> None:
+        """Undo ``bind``. Messages already on the queue stay. Harmless if not bound."""
+        await self._call(Unbind(rid=self._next_rid(), queue=queue, pattern=pattern))
 
     async def subscribe(self, queue: str, *, prefetch: int = DEFAULT_PREFETCH) -> Subscription:
         """Start receiving messages from ``queue``; returns once the broker agreed.
@@ -458,13 +493,14 @@ class Message:
     and the broker delivers it again.
     """
 
-    __slots__ = ("queue", "id", "body", "attempt", "_client", "_settled")
+    __slots__ = ("queue", "id", "body", "attempt", "topic", "_client", "_settled")
 
     def __init__(self, client: Client, deliver: Deliver) -> None:
         self.queue = deliver.queue
         self.id = deliver.id
         self.body: JsonValue = deliver.body
         self.attempt = deliver.attempt  # 1 on first delivery, as far as the broker knows
+        self.topic = deliver.topic  # None unless it was published to a topic
         self._client = client
         self._settled = False
 

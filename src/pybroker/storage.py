@@ -1,7 +1,7 @@
 """Storage: makes messages survive crashes and restarts.
 
 Responsibility:
-    - Append-only write-ahead log: one record per event (ADD, ACK, DELIVERED, MOVE),
+    - Append-only write-ahead log: one record per event (a publish, an ack, ...),
       each with checksums, in numbered segment files (ADR 0009).
     - fsync according to ``BrokerConfig.fsync``.
     - Recovery: replay the log at start-up to rebuild the queues; cut off a torn
@@ -17,7 +17,7 @@ Record layout (all integers big-endian)::
 
     offset  size
          0     4  payload length
-         4     1  record type (1 ADD, 2 ACK, 3 DELIVERED, 4 MOVE)
+         4     1  record type (see ``RecordType``)
          5     4  CRC32 of bytes 0-4: can the length and type be trusted?
          9     4  CRC32 of the payload: can the data be trusted?
         13     n  payload: compact UTF-8 JSON
@@ -28,7 +28,7 @@ Why a bad record in the middle cannot be a torn write: payloads are JSON as
 written by ``json.dumps``, which never emits a raw byte below 0x20 (control
 characters are escaped). A valid header starts with a length below
 ``MAX_RECORD_BYTES``, so its first byte is 0x00-0x03 and its type byte is
-0x01-0x04. So no valid record can be found inside a payload, and finding one
+0x01-0x07. So no valid record can be found inside a payload, and finding one
 after a bad record means real records follow it: the damage is not at the end.
 """
 
@@ -44,7 +44,7 @@ import sys
 import time
 import zlib
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from enum import IntEnum
 from pathlib import Path
@@ -89,6 +89,9 @@ class RecordType(IntEnum):
     ACK = 2
     DELIVERED = 3
     MOVE = 4
+    FANOUT = 5
+    BIND = 6
+    UNBIND = 7
 
 
 @dataclass(frozen=True)
@@ -99,6 +102,44 @@ class AddRecord:
     queue: str
     body: JsonValue
     due_ms: int | None = None  # milliseconds since 1970
+    topic: str | None = None
+
+
+@dataclass(frozen=True)
+class FanoutRecord:
+    """A message was published to ``topic``: one copy, with its own id, per queue.
+
+    One record, so a crash cannot leave the message on some of the queues only,
+    and the body is written once however many queues there are (ADR 0014).
+    """
+
+    topic: str
+    body: JsonValue
+    copies: tuple[tuple[str, str], ...]  # (message id, queue)
+    due_ms: int | None = None
+
+    def adds(self) -> list[AddRecord]:
+        """The same event as one record per copy."""
+        return [
+            AddRecord(message_id, queue, self.body, self.due_ms, self.topic)
+            for message_id, queue in self.copies
+        ]
+
+
+@dataclass(frozen=True)
+class BindRecord:
+    """Topics matching ``pattern`` go to ``queue`` from here on."""
+
+    queue: str
+    pattern: str
+
+
+@dataclass(frozen=True)
+class UnbindRecord:
+    """They no longer do."""
+
+    queue: str
+    pattern: str
 
 
 @dataclass(frozen=True)
@@ -127,7 +168,9 @@ class MoveRecord:
     queue: str
 
 
-Record: TypeAlias = AddRecord | AckRecord | DeliveredRecord | MoveRecord
+Record: TypeAlias = (
+    AddRecord | AckRecord | DeliveredRecord | MoveRecord | FanoutRecord | BindRecord | UnbindRecord
+)
 
 
 # --- encoding ---------------------------------------------------------------------
@@ -146,7 +189,19 @@ def encode_record(record: Record) -> bytes:
         fields = {"id": record.message_id, "queue": record.queue, "body": record.body}
         if record.due_ms is not None:
             fields["due"] = record.due_ms
+        if record.topic is not None:
+            fields["topic"] = record.topic
         payload = _dumps(fields)
+    elif isinstance(record, FanoutRecord):
+        kind = RecordType.FANOUT
+        copies: dict[str, JsonValue] = dict(record.copies)
+        fields = {"topic": record.topic, "copies": copies, "body": record.body}
+        if record.due_ms is not None:
+            fields["due"] = record.due_ms
+        payload = _dumps(fields)
+    elif isinstance(record, BindRecord | UnbindRecord):
+        kind = RecordType.BIND if isinstance(record, BindRecord) else RecordType.UNBIND
+        payload = _dumps({"queue": record.queue, "pattern": record.pattern})
     elif isinstance(record, AckRecord):
         kind = RecordType.ACK
         payload = _dumps({"id": record.message_id})
@@ -165,17 +220,33 @@ def encode_record(record: Record) -> bytes:
 def _decode_payload(kind: int, payload: bytes) -> Record:
     """Turn a checksummed payload into a record. Raises ValueError if it makes no sense."""
     value = json.loads(payload.decode())
-    if not isinstance(value, dict) or not isinstance(value.get("id"), str):
-        raise ValueError("payload is not an object with a string id")
-    if kind == RecordType.ADD:
-        due = value.pop("due", None)  # absent in logs written before delays existed
-        if (
-            set(value) != {"id", "queue", "body"}
-            or not isinstance(value["queue"], str)
-            or not (due is None or type(due) is int)
-        ):
+    if not isinstance(value, dict):
+        raise ValueError("payload is not an object")
+    if kind in (RecordType.BIND, RecordType.UNBIND):
+        if set(value) != {"queue", "pattern"} or not _all_strings(value.values()):
+            raise ValueError("bad BIND payload")
+        binding = BindRecord if kind == RecordType.BIND else UnbindRecord
+        return binding(value["queue"], value["pattern"])
+    if kind in (RecordType.ADD, RecordType.FANOUT):
+        # Absent when not used, and in logs written before they existed.
+        due, topic = value.pop("due", None), value.pop("topic", None)
+        if not (due is None or type(due) is int) or not (topic is None or isinstance(topic, str)):
             raise ValueError("bad ADD payload")
-        return AddRecord(value["id"], value["queue"], value["body"], due)
+        if kind == RecordType.FANOUT:
+            copies = value.get("copies")
+            if (
+                set(value) != {"copies", "body"}
+                or topic is None
+                or not isinstance(copies, dict)
+                or not _all_strings(copies.values())
+            ):
+                raise ValueError("bad FANOUT payload")
+            return FanoutRecord(topic, value["body"], tuple(copies.items()), due)
+        if set(value) != {"id", "queue", "body"} or not _all_strings((value["id"], value["queue"])):
+            raise ValueError("bad ADD payload")
+        return AddRecord(value["id"], value["queue"], value["body"], due, topic)
+    if not isinstance(value.get("id"), str):
+        raise ValueError("no string id")
     if kind == RecordType.MOVE:
         if set(value) != {"id", "queue"} or not isinstance(value["queue"], str):
             raise ValueError("bad MOVE payload")
@@ -187,6 +258,10 @@ def _decode_payload(kind: int, payload: bytes) -> Record:
     if kind == RecordType.DELIVERED:
         return DeliveredRecord(value["id"])
     raise ValueError(f"unknown record type {kind}")
+
+
+def _all_strings(values: Iterable[object]) -> bool:
+    return all(isinstance(value, str) for value in values)
 
 
 # --- reading ----------------------------------------------------------------------
@@ -709,18 +784,26 @@ def superseded(files: list[SegmentFile]) -> list[SegmentFile]:
 
 
 class LogState:
-    """The live messages a sequence of records leaves: what recovery rebuilds,
-    and what compaction keeps."""
+    """The live messages and bindings a sequence of records leaves: what recovery
+    rebuilds, and what compaction keeps."""
 
     def __init__(self) -> None:
         self.live: dict[str, AddRecord] = {}  # in log order
         self.deliveries: dict[str, int] = {}
+        self.bindings: dict[tuple[str, str], None] = {}  # (queue, pattern), in order
 
     def apply(self, record: Record, where: str) -> None:
         if isinstance(record, AddRecord):
             if record.message_id in self.live:
                 raise CorruptLogError(f"{where}: message {record.message_id} added twice")
             self.live[record.message_id] = record
+        elif isinstance(record, FanoutRecord):
+            for add in record.adds():
+                self.apply(add, where)
+        elif isinstance(record, BindRecord):
+            self.bindings[record.queue, record.pattern] = None
+        elif isinstance(record, UnbindRecord):
+            self.bindings.pop((record.queue, record.pattern), None)
         elif isinstance(record, AckRecord):
             if self.live.pop(record.message_id, None) is None:
                 # Its ADD was compacted away, or it was acked twice.
@@ -743,6 +826,7 @@ class LogState:
                 body=r.body,
                 attempt=self.deliveries.get(r.message_id, 0),
                 due_ms=r.due_ms,
+                topic=r.topic,
             )
             for r in self.live.values()
         ]
@@ -762,6 +846,7 @@ class Recovery:
     segments: list[SegmentFile]  # the files kept, all sealed now, in log order
     segments_read: int
     torn_bytes: int  # cut off the end of the last segment (0 after a clean stop)
+    bindings: tuple[tuple[str, str], ...] = ()  # (queue, pattern), oldest first
 
 
 def recover(directory: Path) -> Recovery:
@@ -823,6 +908,7 @@ def recover(directory: Path) -> Recovery:
         segments=remaining,
         segments_read=len(kept),
         torn_bytes=torn,
+        bindings=tuple(state.bindings),
     )
 
 

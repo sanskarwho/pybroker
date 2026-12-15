@@ -25,6 +25,7 @@ from pybroker.broker import Broker
 from pybroker.compaction import Compactor
 from pybroker.config import BrokerConfig, FsyncPolicy
 from pybroker.retries import RetryPolicy
+from pybroker.router import Router
 from pybroker.server import Server
 from pybroker.storage import CorruptLogError, DataDirectoryLockedError, open_log
 
@@ -98,6 +99,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="longest wait before a retry, in seconds (default: %(default)s)",
     )
     serve_parser.add_argument(
+        "--max-queues",
+        type=int,
+        default=_DEFAULTS.max_queues,
+        help="refuse to create more queues than this (default: %(default)s)",
+    )
+    serve_parser.add_argument(
+        "--max-bindings",
+        type=int,
+        default=_DEFAULTS.max_bindings,
+        help="refuse to bind more topic patterns than this (default: %(default)s)",
+    )
+    serve_parser.add_argument(
         "--max-queue-messages",
         type=int,
         default=_DEFAULTS.max_queue_messages,
@@ -138,7 +151,7 @@ async def serve(
     compactor = Compactor(log, min_files=config.compact_after_segments)
     try:
         broker = Broker(config, log)
-        broker.restore(recovery.messages)
+        broker.restore(recovery.messages, recovery.bindings)
         server = Server(config, broker)
         await server.start()
         try:
@@ -192,11 +205,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_delivery_attempts=args.max_attempts,
             retry_base_seconds=args.retry_base,
             retry_max_seconds=args.retry_max,
+            max_queues=args.max_queues,
+            max_bindings=args.max_bindings,
             max_queue_messages=args.max_queue_messages,
             max_pending_bytes=args.max_pending_bytes,
         )
         try:
             RetryPolicy.from_config(config)
+            Router(config.max_queues, config.max_bindings)
             Limits(
                 max_queue_messages=config.max_queue_messages,
                 max_pending_bytes=config.max_pending_bytes,

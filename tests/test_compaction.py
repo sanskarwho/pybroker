@@ -19,11 +19,14 @@ from pybroker.storage import (
     SEGMENT_HEADER,
     AckRecord,
     AddRecord,
+    BindRecord,
     CorruptLogError,
     DeliveredRecord,
+    FanoutRecord,
     MoveRecord,
     Record,
     SegmentFile,
+    UnbindRecord,
     WriteAheadLog,
     encode_record,
     list_segment_files,
@@ -170,7 +173,16 @@ def histories(draw: st.DrawFn) -> list[list[Record]]:
     records: list[Record] = []
     live: list[str] = []
     for n in range(draw(st.integers(0, 30))):
-        kind = draw(st.sampled_from(["add", "deliver", "ack", "move"]))
+        kind = draw(st.sampled_from(["add", "fanout", "deliver", "ack", "move", "bind"]))
+        if kind == "bind":
+            binding = draw(st.sampled_from([BindRecord, UnbindRecord]))
+            records.append(binding(draw(st.sampled_from(["a", "b"])), "x.*"))
+            continue
+        if kind == "fanout":
+            copies = ((f"m{n}", "a"), (f"m{n}b", "b"))
+            records.append(FanoutRecord("x.y", n, copies))
+            live.extend(message_id for message_id, _ in copies)
+            continue
         if kind == "add" or not live:
             due = draw(st.none() | st.integers(0, 2**45))
             records.append(AddRecord(f"m{n}", draw(st.sampled_from(["a", "b"])), n, due))
@@ -201,7 +213,8 @@ def test_compaction_does_not_change_what_recovery_returns(
         if len(sealed) >= 1:
             upto = data.draw(st.integers(1, len(sealed)))
             compact(sealed[:upto])
-        assert recover(compacted).messages == recover(original).messages
+        after, before = recover(compacted), recover(original)
+        assert (after.messages, after.bindings) == (before.messages, before.bindings)
         shutil.rmtree(root, ignore_errors=True)
 
 

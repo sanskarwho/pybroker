@@ -2,8 +2,9 @@
 
 Responsibility:
     - Rewrite the sealed segment files into one file that holds only what is
-      still live: each ADD with no ACK, followed by its DELIVERED records. A moved
-      message is written as an ADD on the queue it moved to.
+      still live: the topic bindings, and each ADD with no ACK, followed by its
+      DELIVERED records. A moved message is written as an ADD on the queue it moved
+      to, and what is left of a FANOUT as one ADD per copy.
     - Make the switch atomic, so a crash at any step loses nothing.
     - Run in a worker thread when enough segments are sealed, never blocking
       publishes (ADR 0010).
@@ -37,6 +38,7 @@ from pybroker import _failpoints
 from pybroker.storage import (
     SEGMENT_HEADER,
     TEMPORARY_SUFFIX,
+    BindRecord,
     DeliveredRecord,
     LogState,
     SegmentFile,
@@ -77,6 +79,7 @@ def compact(files: Sequence[SegmentFile], *, step: Step = _failpoints.crash_at) 
     )
     temporary = output.path.with_name(output.path.name + TEMPORARY_SUFFIX)
     parts = [SEGMENT_HEADER]
+    parts.extend(encode_record(BindRecord(*binding)) for binding in state.bindings)
     for record in state.live.values():
         parts.append(encode_record(record))
         delivered = encode_record(DeliveredRecord(record.message_id))

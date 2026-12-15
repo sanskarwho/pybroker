@@ -47,6 +47,9 @@ class BrokerConfig:
     # Queues are created on first use (ADR 0004). This caps how many, so a typo-prone
     # or hostile client cannot create them without limit. Existing queues always work.
     max_queues: int = 1000
+    # How many topic patterns may be bound to queues (ADR 0014). Publishing to a topic
+    # checks every one of them.
+    max_bindings: int = 1000
     # Backpressure (ADR 0012): past either limit a PUBLISH is refused with QUEUE_FULL.
     # Per queue, so that one queue nobody reads cannot take everything ...
     max_queue_messages: int = 100_000

@@ -19,14 +19,17 @@ from typing import Protocol, TypeAlias
 from pybroker.config import BrokerConfig
 from pybroker.protocol import (
     Ack,
+    Bind,
     Err,
     Hello,
     Nack,
     Ok,
     ProtocolError,
     Publish,
+    PublishTopic,
     Reply,
     Subscribe,
+    Unbind,
     decode_command,
     encode_frame,
     encode_reply,
@@ -42,7 +45,7 @@ _CLOSE_TIMEOUT_SECONDS = 1.0
 
 # The commands the server passes on. HELLO is about the connection itself, so the
 # server answers it and nobody else sees it.
-HandledCommand: TypeAlias = Publish | Subscribe | Ack | Nack
+HandledCommand: TypeAlias = Publish | Subscribe | Ack | Nack | PublishTopic | Bind | Unbind
 
 
 class CommandHandler(Protocol):

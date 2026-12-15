@@ -84,6 +84,16 @@ A message that fails (a `nack()`, no ack within 30 s, or a lost consumer) is ret
 delays. After 5 attempts it moves to the dead-letter queue, which you read like any other:
 `client.subscribe("emails.dlq")` ([ADR 0011](docs/decisions/0011-retries-and-dead-letters.md)).
 
+To let any number of applications react to an event, publish it to a topic. Each queue bound to a
+matching pattern gets a copy, and the consumers of one queue share its messages
+([ADR 0014](docs/decisions/0014-topics-and-consumer-groups.md)):
+
+```python
+await client.bind("billing", "orders.*")  # * is one word, # is any number of words
+await client.bind("audit", "#")
+copies = await client.publish_topic("orders.created", {"order": 17})  # 2
+```
+
 To deliver a message later, publish it with a delay in seconds. It survives restarts, and the
 time spent down counts ([ADR 0013](docs/decisions/0013-delayed-messages.md)):
 

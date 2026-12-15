@@ -45,6 +45,9 @@ between. The broker does not require rids to be unique; that is the client's bus
 | `SUBSCRIBE` | `rid`, `queue`, `prefetch` (1 to 65535) | `OK`, then `DELIVER` frames arrive |
 | `ACK` | `rid`, `id` | `OK` |
 | `NACK` | `rid`, `id`, `requeue` (`true` or `false`) | `OK` |
+| `PUBLISH_TOPIC` | `rid`, `topic`, `body`, optional `delay_ms` | `OK` with `queues`, the number of copies stored |
+| `BIND` | `rid`, `queue`, `pattern` | `OK` |
+| `UNBIND` | `rid`, `queue`, `pattern` | `OK` |
 
 - `HELLO` must be the first command on a connection. It is how a future version 2 broker and a
   version 1 client find out they cannot talk, instead of misreading each other. Any other command
@@ -80,6 +83,11 @@ between. The broker does not require rids to be unique; that is the client's bus
   attempt. With `requeue: false`, or when its attempts are used up, the message moves to the
   dead-letter queue `<queue>.dlq`, an ordinary queue. `requeue: false` on a dead-letter queue
   deletes the message ([ADR 0011](decisions/0011-retries-and-dead-letters.md)).
+- `BIND` copies every later message whose topic matches `pattern` to `queue`. A topic is 1 to 16 words
+  from `A-Z a-z 0-9 _ -`, joined by dots. In a pattern, the word `*` matches exactly one word and `#`
+  any number, also none. `PUBLISH_TOPIC` stores all copies or none. With no matching binding it gets
+  `OK` with `queues: 0`, and the message is dropped. Binding or unbinding twice is harmless
+  ([ADR 0014](decisions/0014-topics-and-consumer-groups.md)).
 - A message not answered within the broker's ack timeout is taken back and delivered again, perhaps
   to another connection. A late `ACK` or `NACK` then gets `UNKNOWN_MESSAGE`. A connection that
   reads nothing for that long is closed.
@@ -94,9 +102,9 @@ Example:
 
 | Message | Fields | Meaning |
 |---|---|---|
-| `OK` | `rid`, plus `id` (for `PUBLISH`) or `version` (for `HELLO`) | The command succeeded. |
+| `OK` | `rid`, plus `id` (for `PUBLISH`), `version` (for `HELLO`) or `queues` (for `PUBLISH_TOPIC`) | The command succeeded. |
 | `ERR` | `rid` (or `null`), `code`, `message`, `fatal` | The command failed. See below. |
-| `DELIVER` | `queue`, `id`, `body`, `attempt` (starts at 1) | A message for a subscriber. Answer with `ACK` or `NACK`. Has no `rid`: it answers no command. |
+| `DELIVER` | `queue`, `id`, `body`, `attempt` (starts at 1), and `topic` if it was published to one | A message for a subscriber. Answer with `ACK` or `NACK`. Has no `rid`: it answers no command. |
 
 ## Validation
 
@@ -130,6 +138,7 @@ Decoding is strict. A message that breaks any of these rules is rejected:
 | `UNKNOWN_COMMAND` | no | `cmd` names no known command. |
 | `BAD_FIELD` | no | A field is missing, unknown, of the wrong type, or out of range. |
 | `QUEUE_LIMIT` | no | `PUBLISH` or `SUBSCRIBE` named a new queue, but `max_queues` queues already exist. The command was not carried out ([ADR 0004](decisions/0004-create-queues-on-first-use.md)). |
+| `BINDING_LIMIT` | no | `BIND` would pass `max_bindings`. Nothing was changed. |
 | `QUEUE_FULL` | no | `PUBLISH` would take its queue past `max_queue_messages` or the broker past `max_pending_bytes`. Nothing was stored, so repeating it later is safe ([ADR 0012](decisions/0012-refuse-publishes-when-full.md)). |
 | `UNKNOWN_MESSAGE` | no | `ACK` or `NACK` named a message that is not in flight to this connection: unknown, already acked, never delivered, or delivered to another connection ([ADR 0006](decisions/0006-delivery-and-ack-rules.md)). The command was not carried out. |
 

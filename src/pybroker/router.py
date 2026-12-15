@@ -3,12 +3,13 @@
 Responsibility:
     - Direct routing: the routing key is the queue name.
     - Create queues on first use, up to ``max_queues`` (ADR 0004).
-    - Later: topic routing with wildcards (``orders.*``) and fan-out, which is why
-      ``route`` already returns a tuple of names.
+    - Topic routing: remember which patterns are bound to which queues, and find every
+      queue a topic goes to (ADR 0014). Several consumers of one bound queue share
+      its messages: that is a consumer group.
 
 Does not store messages and keeps nothing on disk. Its only state is the set of
-known queue names, which a crash loses and start-up recovery rebuilds from the
-write-ahead log through ``restore``.
+known queue names and the bindings, which a crash loses and start-up recovery
+rebuilds from the write-ahead log through ``restore``.
 
 Names are not validated here: ``protocol.py`` checks them when a command is
 decoded.
@@ -18,6 +19,8 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable
+
+from pybroker.topics import matches
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +42,15 @@ class QueueLimitError(Exception):
         self.max_queues = max_queues
 
 
+class BindingLimitError(Exception):
+    """A new binding was refused because ``max_bindings`` exist. Handled like QueueLimitError."""
+
+    code = "BINDING_LIMIT"
+
+    def __init__(self, max_bindings: int) -> None:
+        super().__init__(f"cannot bind: the limit of {max_bindings} bindings is reached")
+
+
 class Router:
     """Maps a routing key to queue names, creating queues on first use.
 
@@ -47,9 +59,12 @@ class Router:
     both slip past the cap.
     """
 
-    def __init__(self, max_queues: int) -> None:
+    def __init__(self, max_queues: int, max_bindings: int = 1000) -> None:
         if max_queues < 1:
             raise ValueError(f"max_queues must be at least 1, got {max_queues}")
+        self._max_bindings = max_bindings
+        # (queue, pattern) pairs; a dict used as a set that keeps its order.
+        self._bindings: dict[tuple[str, str], None] = {}
         self._max_queues = max_queues
         self._queues: set[str] = set()
 
@@ -66,22 +81,53 @@ class Router:
         """
         return (self._get_or_create(routing_key),)
 
+    @property
+    def bindings(self) -> tuple[tuple[str, str], ...]:
+        """Every (queue, pattern) binding, oldest first."""
+        return tuple(self._bindings)
+
+    def match(self, topic: str) -> tuple[str, ...]:
+        """Return the queues a message published to ``topic`` goes to, each once.
+
+        Empty if no pattern matches: then nobody has asked for the message.
+        """
+        return tuple({q: None for q, pattern in self._bindings if matches(pattern, topic)})
+
+    def bind(self, queue: str, pattern: str) -> None:
+        """Send topics matching ``pattern`` to ``queue``, creating it if needed.
+
+        Binding the same pair again changes nothing.
+        """
+        if (queue, pattern) in self._bindings:
+            return
+        if len(self._bindings) >= self._max_bindings:
+            raise BindingLimitError(self._max_bindings)
+        self._get_or_create(queue)
+        self._bindings[queue, pattern] = None
+
+    def unbind(self, queue: str, pattern: str) -> None:
+        """Remove a binding, if it exists. The queue and its messages stay."""
+        self._bindings.pop((queue, pattern), None)
+
     def declare(self, name: str) -> str:
         """Return the queue a SUBSCRIBE reads from, creating it if needed.
 
-        Separate from ``route`` because a publish may fan out to many queues
-        once topic routing exists, but a consumer always reads from one.
+        Separate from ``match`` because a publish to a topic may go to many
+        queues, but a consumer always reads from one.
         """
         return self._get_or_create(name)
 
-    def restore(self, names: Iterable[str]) -> None:
-        """Re-add queues found in the write-ahead log at start-up.
+    def restore(self, names: Iterable[str], bindings: Iterable[tuple[str, str]] = ()) -> None:
+        """Re-add queues and bindings found in the write-ahead log at start-up.
 
-        Ignores the cap: refusing a queue that still holds stored messages would
+        Ignores the caps: refusing a queue that still holds stored messages would
         make them unreachable, and an acknowledged message must never be lost.
         """
         before = len(self._queues)
         self._queues.update(names)
+        for queue, pattern in bindings:
+            self._queues.add(queue)
+            self._bindings[queue, pattern] = None
         if len(self._queues) > self._max_queues:
             logger.warning(
                 "restored %d queues, more than max_queues=%d; new queues will be refused",
