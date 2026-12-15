@@ -81,7 +81,8 @@ each message in exactly one of three places:
 
 - **ready**: a first-in, first-out line of messages waiting for a consumer.
 - **in flight**: messages handed to a consumer and not yet acked, looked up by id.
-- **delayed**: failed messages waiting for their retry.
+- **delayed**: messages waiting for a time: failed ones for their retry, and ones published with a
+  delay for their due time.
 
 | Operation | Moves a message | Used for |
 |---|---|---|
@@ -90,7 +91,8 @@ each message in exactly one of three places:
 | `ack` | in flight -> gone | `ACK`, and leaving for the dead-letter queue |
 | `requeue` | in flight -> front of ready | disconnect |
 | `delay` | in flight -> delayed | `NACK` with requeue, ack timeout |
-| `release` | delayed -> front of ready | the retry delay has passed |
+| `put_delayed` | new -> delayed | `PUBLISH` with a delay |
+| `release` | delayed -> front of ready (a retry) or back (never delivered) | the delay has passed |
 
 `ack` and `requeue` refuse an id that is not in flight with `UnknownMessageError`, which the
 handler sends as a non-fatal `UNKNOWN_MESSAGE` error. `put` refuses an id the queue already
@@ -242,8 +244,22 @@ message cannot use up its attempts without being sent.
 | Delays kept in memory only | No extra record per retry | A restart retries early |
 | One timer per sent message | Simple and exact; `asyncio` keeps them in a heap | A timer object per unacked message |
 
-Known gaps: the reason for a dead letter is only in the broker's log output, and delayed messages
-(publish now, deliver later) are a separate feature.
+Known gap: the reason for a dead letter is only in the broker's log output.
+
+### Delayed messages
+
+`client.publish("emails", body, delay=600)` stores the message now and delivers it no earlier than
+ten minutes later ([ADR 0013](decisions/0013-delayed-messages.md)). The broker turns the delay into
+a due time and writes it into the `ADD` record. The message then waits in the queue's delayed
+table with an event-loop timer, and joins the back of the line when it fires.
+
+| Crash happens... | After a restart |
+|---|---|
+| Before the `ADD` is durable | Nothing was stored; the producer saw no `OK` |
+| While the message waits | It waits for what is left: the due time is a moment, not a duration |
+| And the broker is down past the due time | Ready at once |
+
+`tests/crash/test_crash_delayed.py` covers the last two rows.
 
 ### Backpressure
 
@@ -301,7 +317,7 @@ when one is full and on every start. Each record is:
 
 | Record | Payload | Written when | Waits for the disk? |
 |---|---|---|---|
-| `ADD` | `id`, `queue`, `body` | `PUBLISH`, before the message is queued and before `OK` | per the fsync policy |
+| `ADD` | `id`, `queue`, `body`, and `due` if delayed | `PUBLISH`, before the message is queued and before `OK` | per the fsync policy |
 | `ACK` | `id` | `ACK`, or `NACK` without requeue on a dead-letter queue, after the dispatcher accepted it, before `OK` | per the fsync policy |
 | `DELIVERED` | `id` | each time the message is sent to a consumer | no: best effort |
 | `MOVE` | `id`, `queue` | the message goes to its dead-letter queue | only for `NACK` without requeue, before `OK` |

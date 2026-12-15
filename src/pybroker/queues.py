@@ -7,8 +7,8 @@ Responsibility:
       at once or after a retry delay.
 
 Every message is in exactly one place: the ready line, the in-flight table, the
-delayed table (waiting for its retry), or gone (acked, or moved to another
-queue). The queue only moves messages between these places; the dispatcher
+delayed table (waiting for a publish or retry delay to pass), or gone (acked, or
+moved to another queue). The queue only moves messages between these places; the dispatcher
 decides when. It knows nothing about connections or time, so it is tested alone.
 
 Not durable: a crash loses everything here. The write-ahead log makes messages
@@ -45,12 +45,15 @@ class Message:
     """One message. ``attempt`` counts how often it has been handed out.
 
     ``body`` is shared, not copied: nothing may change it after ``put``.
+    ``due_ms`` is when a delayed message may first be delivered, in milliseconds
+    since 1970, so that it still means something after a restart.
     """
 
     id: str
     queue: str
     body: JsonValue
     attempt: int = 0
+    due_ms: int | None = None
 
 
 class UnknownMessageError(Exception):
@@ -94,7 +97,7 @@ class MessageQueue:
 
     @property
     def delayed_count(self) -> int:
-        """Messages waiting for their retry delay to pass."""
+        """Messages waiting for their publish or retry delay to pass."""
         return len(self._delayed)
 
     def __len__(self) -> int:
@@ -107,6 +110,16 @@ class MessageQueue:
         Raises ValueError if it belongs to another queue or its id is already
         here; either is a bug (for example a log record replayed twice).
         """
+        self._check_new(message)
+        self._ready.append(message)
+        self._ready_ids.add(message.id)
+
+    def put_delayed(self, message: Message) -> None:
+        """Add ``message`` but keep it aside until ``release``. Raises as ``put``."""
+        self._check_new(message)
+        self._delayed[message.id] = message
+
+    def _check_new(self, message: Message) -> None:
         if message.queue != self.name:
             raise ValueError(f"message for queue {message.queue!r} put on {self.name!r}")
         if (
@@ -115,8 +128,6 @@ class MessageQueue:
             or message.id in self._delayed
         ):
             raise ValueError(f"message {message.id!r} is already on queue {self.name!r}")
-        self._ready.append(message)
-        self._ready_ids.add(message.id)
 
     def take(self) -> Message | None:
         """Hand out the front message and mark it in flight, or return None if empty.
@@ -154,8 +165,17 @@ class MessageQueue:
         return message
 
     def release(self, message_id: str) -> Message:
-        """A delayed message may be delivered again: move it to the front of the line."""
-        return self._put_front(self._delayed.pop(message_id))
+        """A delayed message may be delivered now: move it into the line.
+
+        A retry goes to the front, close to its original place. A message never
+        delivered goes to the back, as if it had been published at this moment.
+        """
+        message = self._delayed.pop(message_id)
+        if message.attempt > 0:
+            return self._put_front(message)
+        self._ready.append(message)
+        self._ready_ids.add(message.id)
+        return message
 
     def _put_front(self, message: Message) -> Message:
         self._ready.appendleft(message)

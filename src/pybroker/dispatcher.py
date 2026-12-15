@@ -1,6 +1,7 @@
 """Dispatcher: delivers messages to consumers and tracks acknowledgements.
 
 Responsibility:
+    - Hold back a message published with a delay until it is due (ADR 0013).
     - Hold the message queues, and remember which subscription holds each
       in-flight message, because ACK and NACK name a message only by its id.
     - Choose a consumer for each message: round-robin, skipping any consumer that
@@ -43,14 +44,16 @@ Not durable: a crash loses all of this. That is by design, since "who holds what
 only means something while those connections exist. After a restart every
 unacked message is simply ready again, with the attempt count the log kept:
 ``on_deliver`` is called for each message as it is sent, and the broker writes a
-DELIVERED record for it. Timers are lost too: a message that was waiting for its
-retry is ready at once after a restart.
+DELIVERED record for it. Timers are lost too. A message that was waiting for its
+retry is ready at once after a restart; one published with a delay carries its due
+time, so ``restore`` starts a new timer for whatever is left of it.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
@@ -149,8 +152,11 @@ class Dispatcher:
     # --- commands ----------------------------------------------------------------
 
     def publish(self, message: Message) -> None:
-        """Add ``message`` to its queue and deliver it if a consumer has room."""
-        self._queue(message.queue).put(message)
+        """Add ``message`` to its queue and deliver it if it is due and a consumer has room.
+
+        Must be called from inside the event loop: a delayed message starts a timer.
+        """
+        self._add(message)
         self._pump(message.queue)
 
     def restore(self, messages: Iterable[Message]) -> None:
@@ -165,7 +171,7 @@ class Dispatcher:
             if self._policy.exhausted(message.queue, message.attempt):
                 self._dead_letter(message, "no attempts left after a restart")
                 continue
-            self._queue(message.queue).put(message)
+            self._add(message)
             names.add(message.queue)
         for name in names:
             self._pump(name)
@@ -275,6 +281,20 @@ class Dispatcher:
             queue = self._queues[name] = MessageQueue(name)
         return queue
 
+    def _add(self, message: Message) -> None:
+        """Put ``message`` in line, or aside with a timer if it is not due yet.
+
+        The due time is wall-clock time, the only kind a restart can read, but the
+        wait is measured once and then kept by the event loop's own clock: changing
+        the system clock does not disturb timers that are already running.
+        """
+        wait = 0.0 if message.due_ms is None else message.due_ms / 1000 - time.time()
+        if wait <= 0:
+            self._queue(message.queue).put(message)
+            return
+        self._queue(message.queue).put_delayed(message)
+        asyncio.get_running_loop().call_later(wait, self._release, message)
+
     def _owned_by(self, connection: Sender, message_id: str) -> _Subscription:
         """The subscription holding ``message_id``, if it belongs to ``connection``.
 
@@ -318,7 +338,7 @@ class Dispatcher:
 
         It keeps its id, so it can be traced, and starts counting attempts afresh.
         """
-        moved = replace(message, queue=dead_letter_queue(message.queue), attempt=0)
+        moved = replace(message, queue=dead_letter_queue(message.queue), attempt=0, due_ms=None)
         logger.warning(
             "message %s moved from %r to %r after attempt %d: %s",
             message.id,

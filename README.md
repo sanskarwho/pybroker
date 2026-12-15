@@ -47,6 +47,7 @@ Reliability
 - [x] Log compaction
 - [x] Ack timeouts, retries with backoff, dead-letter queue
 - [x] Prefetch limits and backpressure
+- [ ] Delayed messages
 
 Extras
 - [ ] Topic routing and consumer groups
@@ -82,6 +83,13 @@ pybroker serve --port 5555 --data-dir data       # --fsync always (default) | ba
 A message that fails (a `nack()`, no ack within 30 s, or a lost consumer) is retried with growing
 delays. After 5 attempts it moves to the dead-letter queue, which you read like any other:
 `client.subscribe("emails.dlq")` ([ADR 0011](docs/decisions/0011-retries-and-dead-letters.md)).
+
+To deliver a message later, publish it with a delay in seconds. It survives restarts, and the
+time spent down counts ([ADR 0013](docs/decisions/0013-delayed-messages.md)):
+
+```python
+await client.publish("reminders", {"to": "asha"}, delay=600)
+```
 
 When consumers fall too far behind, `publish()` raises `QueueFullError` instead of letting the
 broker run out of memory. Nothing was stored, so wait and try again

@@ -22,6 +22,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from pybroker.protocol import (
+    MAX_DELAY_MS,
     MAX_PREFETCH,
     MAX_RID,
     Ack,
@@ -68,7 +69,14 @@ json_values: st.SearchStrategy[JsonValue] = st.recursive(
 
 commands: st.SearchStrategy[Command] = st.one_of(
     st.builds(Hello, rid=rids, version=st.just(1)),
-    st.builds(Publish, rid=rids, queue=names, body=json_values, id=st.none() | names),
+    st.builds(
+        Publish,
+        rid=rids,
+        queue=names,
+        body=json_values,
+        id=st.none() | names,
+        delay_ms=st.integers(min_value=0, max_value=MAX_DELAY_MS),
+    ),
     st.builds(
         Subscribe, rid=rids, queue=names, prefetch=st.integers(min_value=1, max_value=MAX_PREFETCH)
     ),

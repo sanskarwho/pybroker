@@ -53,11 +53,13 @@ from __future__ import annotations
 import asyncio
 import itertools
 import logging
+import math
 from collections import deque
 from types import TracebackType
 
 from pybroker.protocol import (
     DEFAULT_MAX_FRAME_BYTES,
+    MAX_DELAY_MS,
     PROTOCOL_VERSION,
     Ack,
     Command,
@@ -210,16 +212,23 @@ class Client:
         """True once the connection has ended, by close() or otherwise."""
         return self._lost is not None
 
-    async def publish(self, queue: str, body: JsonValue) -> str:
+    async def publish(self, queue: str, body: JsonValue, *, delay: float = 0) -> str:
         """Store ``body`` on ``queue`` and return the id the broker gave it.
+
+        With ``delay``, the broker stores it now and delivers it no earlier than that
+        many seconds later, even if it restarts in between.
 
         Returning means the broker has the message. On OutcomeUnknownError it may
         or may not: publishing again can create a duplicate, with a new id.
         Raises QueueFullError if the broker has no room; try again later.
         Raises ValueError (before sending) if the body cannot be encoded as JSON or
-        the frame would be larger than ``max_frame_bytes``.
+        the frame would be larger than ``max_frame_bytes``, or if ``delay`` is negative or
+        over a year.
         """
-        ok = await self._call(Publish(rid=self._next_rid(), queue=queue, body=body))
+        delay_ms = _milliseconds(delay)
+        ok = await self._call(
+            Publish(rid=self._next_rid(), queue=queue, body=body, delay_ms=delay_ms)
+        )
         if ok.id is None:
             self._shut("the broker's OK for PUBLISH had no message id", clean=False)
             raise OutcomeUnknownError("the broker's OK for PUBLISH had no message id")
@@ -428,6 +437,13 @@ class Client:
         else:
             logger.info("connection to the broker ended: %s", reason)
             self._writer.transport.abort()
+
+
+def _milliseconds(delay: float) -> int:
+    """Rounded up, so a message is never early."""
+    if not 0 <= delay * 1000 <= MAX_DELAY_MS:  # also refuses NaN
+        raise ValueError(f"delay must be between 0 and {MAX_DELAY_MS // 1000} seconds, got {delay}")
+    return math.ceil(delay * 1000)
 
 
 # --- Consuming ------------------------------------------------------------------

@@ -93,11 +93,12 @@ class RecordType(IntEnum):
 
 @dataclass(frozen=True)
 class AddRecord:
-    """A message was published to ``queue``."""
+    """A message was published to ``queue``, not to be delivered before ``due_ms`` if set."""
 
     message_id: str
     queue: str
     body: JsonValue
+    due_ms: int | None = None  # milliseconds since 1970
 
 
 @dataclass(frozen=True)
@@ -142,7 +143,10 @@ def encode_record(record: Record) -> bytes:
     """The bytes of one record, header and payload."""
     if isinstance(record, AddRecord):
         kind = RecordType.ADD
-        payload = _dumps({"id": record.message_id, "queue": record.queue, "body": record.body})
+        fields = {"id": record.message_id, "queue": record.queue, "body": record.body}
+        if record.due_ms is not None:
+            fields["due"] = record.due_ms
+        payload = _dumps(fields)
     elif isinstance(record, AckRecord):
         kind = RecordType.ACK
         payload = _dumps({"id": record.message_id})
@@ -164,9 +168,14 @@ def _decode_payload(kind: int, payload: bytes) -> Record:
     if not isinstance(value, dict) or not isinstance(value.get("id"), str):
         raise ValueError("payload is not an object with a string id")
     if kind == RecordType.ADD:
-        if set(value) != {"id", "queue", "body"} or not isinstance(value["queue"], str):
+        due = value.pop("due", None)  # absent in logs written before delays existed
+        if (
+            set(value) != {"id", "queue", "body"}
+            or not isinstance(value["queue"], str)
+            or not (due is None or type(due) is int)
+        ):
             raise ValueError("bad ADD payload")
-        return AddRecord(value["id"], value["queue"], value["body"])
+        return AddRecord(value["id"], value["queue"], value["body"], due)
     if kind == RecordType.MOVE:
         if set(value) != {"id", "queue"} or not isinstance(value["queue"], str):
             raise ValueError("bad MOVE payload")
@@ -721,7 +730,7 @@ class LogState:
             moved = self.live.pop(record.message_id, None)
             if moved is not None:
                 # Re-inserted at the end: it joined the back of its new queue.
-                self.live[record.message_id] = replace(moved, queue=record.queue)
+                self.live[record.message_id] = replace(moved, queue=record.queue, due_ms=None)
                 self.deliveries.pop(record.message_id, None)
         elif record.message_id in self.live:
             self.deliveries[record.message_id] = self.deliveries.get(record.message_id, 0) + 1
@@ -733,6 +742,7 @@ class LogState:
                 queue=r.queue,
                 body=r.body,
                 attempt=self.deliveries.get(r.message_id, 0),
+                due_ms=r.due_ms,
             )
             for r in self.live.values()
         ]

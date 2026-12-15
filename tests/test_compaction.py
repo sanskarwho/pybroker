@@ -172,7 +172,8 @@ def histories(draw: st.DrawFn) -> list[list[Record]]:
     for n in range(draw(st.integers(0, 30))):
         kind = draw(st.sampled_from(["add", "deliver", "ack", "move"]))
         if kind == "add" or not live:
-            records.append(AddRecord(f"m{n}", draw(st.sampled_from(["a", "b"])), n))
+            due = draw(st.none() | st.integers(0, 2**45))
+            records.append(AddRecord(f"m{n}", draw(st.sampled_from(["a", "b"])), n, due))
             live.append(f"m{n}")
         elif kind == "deliver":
             records.append(DeliveredRecord(draw(st.sampled_from(live))))
