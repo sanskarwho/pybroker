@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -268,6 +270,38 @@ async def test_records_in_separate_frames_share_an_fsync(
         assert fsyncs <= 8
         await follower.stopped()
     assert stored(copy) == list(range(1, 31))
+
+
+async def test_stopping_while_the_log_is_being_closed_waits_for_it(
+    primary: BrokerConfig,
+    copy: BrokerConfig,
+    started: list[Running | Following],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logs: list[WriteAheadLog] = []
+    closing = threading.Event()
+
+    def slow_fsync(fd: int) -> None:
+        if logs and logs[0]._closing:
+            closing.set()
+            time.sleep(0.3)
+
+    def make_log(*args: Any, **options: Any) -> WriteAheadLog:
+        logs.append(WriteAheadLog(*args, fsync=slow_fsync, **options))
+        return logs[-1]
+
+    monkeypatch.setattr(replication, "WriteAheadLog", make_log)
+    broker = Running(replace(primary, replicas=0))
+    started.append(broker)
+    follower = Following(copy, await broker.port())
+    started.append(follower)
+    await follower.synced()
+    await broker.stopped()  # so the follower closes its log by itself ...
+    await until(closing.is_set)
+    await follower.stopped()  # ... and is told to stop in the middle of that
+    # The lock is free now, so another broker may use the directory.
+    assert logs[0]._fd == -1, "the log file is still open"
+    assert stored(copy) == []
 
 
 async def test_a_publish_caught_by_a_lost_follower_waits_for_it_to_return(

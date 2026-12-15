@@ -376,6 +376,23 @@ async def _until_one_fails(*loops: Coroutine[Any, Any, None]) -> None:
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def _finish(work: Coroutine[Any, Any, object]) -> None:
+    """Await ``work`` to its end, even if cancelled meanwhile; then pass the cancellation on.
+
+    For file work, which must be over before the directory's lock is given back.
+    """
+    task = asyncio.create_task(work)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.wait([task])  # unlike awaiting the task, this never cancels it
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
+    task.result()
+
+
 def _pack(seq: int) -> bytes:
     return seq.to_bytes(8, "big")
 
@@ -579,9 +596,9 @@ class Follower:
             while (body := await self._frame(reader, b"SE"))[:1] == b"S":
                 chunk = body[1:]
                 await asyncio.to_thread(_records, chunk)  # checks every checksum
-                await asyncio.to_thread(file.write, chunk)
+                await _finish(asyncio.to_thread(file.write, chunk))
             file.flush()
-            await asyncio.to_thread(os.fsync, file.fileno())
+            await _finish(asyncio.to_thread(os.fsync, file.fileno()))
         _failpoints.crash_at("follower.before_commit")
         os.replace(partial, output.path)  # the commit point, as in compaction
         fsync_directory(self._wal)
@@ -617,9 +634,9 @@ class Follower:
             segment_bytes=config.segment_bytes,
             sealed=[snapshot],
         )
-        await log.start()
         compactor = Compactor(log, min_files=config.compact_after_segments)
         try:
+            await _finish(log.start())
             logger.info("in sync with the primary at %s:%d", *self._address)
             self._in_sync = True
             if self._on_sync is not None:
@@ -655,8 +672,8 @@ class Follower:
 
             await _until_one_fails(receive(), acknowledge())
         finally:
-            await compactor.close()
-            await log.close()
+            await _finish(compactor.close())
+            await _finish(log.close())
 
 
 def _records(data: bytes) -> list[Record]:
