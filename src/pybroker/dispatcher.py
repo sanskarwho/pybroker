@@ -5,11 +5,27 @@ Responsibility:
       in-flight message, because ACK and NACK name a message only by its id.
     - Choose a consumer for each message: round-robin, skipping any consumer that
       already holds ``prefetch`` unacked messages.
-    - On ACK: forget the message. On NACK: requeue it, or drop it if the consumer
-      asked for no requeue (there is no dead-letter queue yet).
+    - On ACK: forget the message. On NACK: retry it later, or dead-letter it if
+      the consumer asked for no requeue.
+    - Take a message back when its consumer does not answer within the ack timeout.
     - When a connection ends: requeue everything it held and forget its subscriptions.
+    - Move a message that has used up its attempts to its dead-letter queue.
 
-Delivery guarantee is at-least-once (ADR 0001); the rules for acks are in ADR 0006.
+Delivery guarantee is at-least-once (ADR 0001); the rules for acks are in ADR 0006
+and those for retries and dead letters in ADR 0011 and ``retries.py``.
+
+What happens to a message that was not acked:
+
+    ===========================  =========================================
+    NACK with requeue            retried after a backoff delay
+    ack timeout                  retried after a backoff delay
+    connection ended             requeued at once: the consumer failed, and
+                                 another one may be waiting
+    ... never actually sent      requeued at once, the attempt not counted
+    any of these on the last     dead-letter queue (except "never sent")
+    attempt
+    NACK without requeue         dead-letter queue; dropped if already on one
+    ===========================  =========================================
 
 Two kinds of work are kept apart on purpose:
 
@@ -26,10 +42,9 @@ themselves, a DELIVER triggered by a command cannot overtake the reply to it.
 Not durable: a crash loses all of this. That is by design, since "who holds what"
 only means something while those connections exist. After a restart every
 unacked message is simply ready again, with the attempt count the log kept:
-``on_deliver`` is called for each message handed out, and the broker writes a
-DELIVERED record for it.
-
-Not here yet (layer 2): ack timeouts, retries with backoff, the dead-letter queue.
+``on_deliver`` is called for each message as it is sent, and the broker writes a
+DELIVERED record for it. Timers are lost too: a message that was waiting for its
+retry is ready at once after a restart.
 """
 
 from __future__ import annotations
@@ -38,11 +53,12 @@ import asyncio
 import logging
 from collections import deque
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Protocol
 
 from pybroker.protocol import Deliver, Reply
 from pybroker.queues import Message, MessageQueue, UnknownMessageError
+from pybroker.retries import RetryPolicy, dead_letter_queue, is_dead_letter_queue
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +92,16 @@ class _Subscription:
 
 
 @dataclass(eq=False)
+class _Delivery:
+    """One in-flight message: who holds it, and since it was sent, its deadline."""
+
+    subscription: _Subscription
+    # None until the DELIVER is being written. The clock starts then and not when
+    # the message joined the outbox, so waiting behind others costs it nothing.
+    timer: asyncio.TimerHandle | None = None
+
+
+@dataclass(eq=False)
 class _Client:
     """Per-connection delivery state: its subscriptions, outbox and sender task."""
 
@@ -88,16 +114,24 @@ class _Client:
 class Dispatcher:
     """Owns the queues and decides which consumer receives each message."""
 
-    def __init__(self, on_deliver: Callable[[Message], None] | None = None) -> None:
-        # Called with each message as it is handed to a consumer. Must not raise
-        # or block: it runs inside the synchronous pump.
+    def __init__(
+        self,
+        policy: RetryPolicy | None = None,
+        *,
+        on_deliver: Callable[[Message], None] | None = None,
+        on_dead_letter: Callable[[Message], None] | None = None,
+    ) -> None:
+        self._policy = policy or RetryPolicy()
+        # Called with each message just before it is sent, and with each message
+        # just before it joins its dead-letter queue. Must not raise or block.
         self._on_deliver = on_deliver
+        self._on_dead_letter = on_dead_letter
         self._queues: dict[str, MessageQueue] = {}
         # Per queue, the subscriptions in round-robin order. The front is next.
         self._consumers: dict[str, deque[_Subscription]] = {}
         self._clients: dict[Sender, _Client] = {}
-        # Message id -> the subscription holding it. ACK and NACK carry no queue name.
-        self._in_flight: dict[str, _Subscription] = {}
+        # Message id -> its delivery. ACK and NACK carry no queue name.
+        self._in_flight: dict[str, _Delivery] = {}
 
     # --- reading state, for stats and tests ------------------------------------
 
@@ -122,10 +156,15 @@ class Dispatcher:
     def restore(self, messages: Iterable[Message]) -> None:
         """Put messages recovered from the log on their queues, in the order given.
 
-        Each keeps its ``attempt``, so the next delivery continues the count.
+        Each keeps its ``attempt``, so the next delivery continues the count. One
+        that has none left goes to its dead-letter queue: otherwise a message that
+        brings the broker down could escape the limit forever.
         """
         names: set[str] = set()
         for message in messages:
+            if self._policy.exhausted(message.queue, message.attempt):
+                self._dead_letter(message, "no attempts left after a restart")
+                continue
             self._queue(message.queue).put(message)
             names.add(message.queue)
         for name in names:
@@ -166,28 +205,33 @@ class Dispatcher:
         self._pump(subscription.queue)
         return message
 
-    def nack(self, connection: Sender, message_id: str, requeue: bool) -> Message:
-        """Give message ``message_id`` back: to the front of its queue, or dropped.
+    def nack(self, connection: Sender, message_id: str, requeue: bool) -> Message | None:
+        """Give message ``message_id`` back, to be retried or dead-lettered.
 
-        Dropping is what the consumer asked for with ``requeue=False``. There is no
-        dead-letter queue yet, so the message is gone; a warning records it.
+        Returns the message, on its dead-letter queue if it went there. Returns
+        None if it is gone for good: rejected without requeue by a consumer of a
+        dead-letter queue, which has nowhere further to send it.
         Raises UnknownMessageError unless the message is in flight to ``connection``.
         """
         subscription = self._owned_by(connection, message_id)
-        queue = self._queues[subscription.queue]
-        if requeue:
-            message = queue.requeue(message_id)
-        else:
-            message = queue.ack(message_id)
-            logger.warning(
-                "dropped message %s from queue %r after NACK without requeue (attempt %d)",
-                message.id,
-                message.queue,
-                message.attempt,
-            )
+        message = subscription.unacked[message_id]
+        result: Message | None
         self._forget(subscription, message_id)
+        if requeue:
+            result = self._retry(message, "NACK")
+        else:
+            self._queues[message.queue].ack(message_id)
+            if is_dead_letter_queue(message.queue):
+                logger.warning(
+                    "dropped message %s from %r after NACK without requeue",
+                    message.id,
+                    message.queue,
+                )
+                result = None
+            else:
+                result = self._dead_letter(message, "NACK without requeue")
         self._pump(subscription.queue)
-        return message
+        return result
 
     async def disconnect(self, connection: Sender) -> None:
         """``connection`` has ended: requeue everything it held, drop its subscriptions.
@@ -201,12 +245,19 @@ class Dispatcher:
         for subscription in client.subscriptions.values():
             self._consumers[subscription.queue].remove(subscription)
             queue = self._queues[subscription.queue]
+            back: list[tuple[str, bool]] = []
+            for message in list(subscription.unacked.values()):
+                sent = self._in_flight[message.id].timer is not None
+                self._forget(subscription, message.id)
+                if sent and self._policy.exhausted(message.queue, message.attempt):
+                    queue.ack(message.id)
+                    self._dead_letter(message, "the consumer disconnected")
+                else:
+                    back.append((message.id, not sent))
             # requeue puts a message at the front, so going newest-first leaves
             # the oldest at the very front: the original order is kept.
-            for message_id in reversed(subscription.unacked):
-                queue.requeue(message_id)
-                del self._in_flight[message_id]
-            subscription.unacked.clear()
+            for message_id, undelivered in reversed(back):
+                queue.requeue(message_id, undelivered=undelivered)
         client.outbox.clear()
         for name in client.subscriptions:
             self._pump(name)
@@ -230,14 +281,75 @@ class Dispatcher:
         A message held by another connection is refused like an unknown one (ADR
         0006), and the error does not say which queue it is on.
         """
-        subscription = self._in_flight.get(message_id)
-        if subscription is None or subscription.connection is not connection:
+        delivery = self._in_flight.get(message_id)
+        if delivery is None or delivery.subscription.connection is not connection:
             raise UnknownMessageError(None, message_id)
-        return subscription
+        return delivery.subscription
 
     def _forget(self, subscription: _Subscription, message_id: str) -> None:
+        """``subscription`` no longer holds the message. Stops its ack timer."""
         del subscription.unacked[message_id]
-        del self._in_flight[message_id]
+        timer = self._in_flight.pop(message_id).timer
+        if timer is not None:
+            timer.cancel()
+
+    def _retry(self, message: Message, reason: str) -> Message:
+        """Deliver a failed in-flight message again after its backoff, or give up on it.
+
+        The queue still counts it as in flight; its subscription has let go of it.
+        """
+        queue = self._queues[message.queue]
+        if self._policy.exhausted(message.queue, message.attempt):
+            queue.ack(message.id)
+            return self._dead_letter(message, reason)
+        delay = self._policy.delay(message.attempt)
+        if delay <= 0:
+            return queue.requeue(message.id)
+        queue.delay(message.id)
+        asyncio.get_running_loop().call_later(delay, self._release, message)
+        return message
+
+    def _release(self, message: Message) -> None:
+        self._queues[message.queue].release(message.id)
+        self._pump(message.queue)
+
+    def _dead_letter(self, message: Message, reason: str) -> Message:
+        """Put ``message``, already off its own queue, on its dead-letter queue.
+
+        It keeps its id, so it can be traced, and starts counting attempts afresh.
+        """
+        moved = replace(message, queue=dead_letter_queue(message.queue), attempt=0)
+        logger.warning(
+            "message %s moved from %r to %r after attempt %d: %s",
+            message.id,
+            message.queue,
+            moved.queue,
+            message.attempt,
+            reason,
+        )
+        # Recorded first: the MOVE must come before any record of its new life.
+        if self._on_dead_letter is not None:
+            self._on_dead_letter(moved)
+        self._queue(moved.queue).put(moved)
+        self._pump(moved.queue)
+        return moved
+
+    def _timed_out(self, subscription: _Subscription, message: Message) -> None:
+        """The consumer did not answer in time: take the message back.
+
+        Its connection stays open, since it may only be slow. A late ACK is then
+        refused as unknown, unless the same connection was given the message again.
+        """
+        logger.warning(
+            "no answer for message %s from %r within %g s (attempt %d)",
+            message.id,
+            message.queue,
+            self._policy.ack_timeout,
+            message.attempt,
+        )
+        self._forget(subscription, message.id)
+        self._retry(message, "ack timeout")
+        self._pump(message.queue)
 
     def _pump(self, name: str) -> None:
         """Hand ready messages of queue ``name`` to consumers with room, round-robin.
@@ -256,9 +368,7 @@ class Dispatcher:
             message = queue.take()
             assert message is not None  # ready_count was not zero
             subscription.unacked[message.id] = message
-            self._in_flight[message.id] = subscription
-            if self._on_deliver is not None:
-                self._on_deliver(message)
+            self._in_flight[message.id] = _Delivery(subscription)
             client = self._clients[subscription.connection]
             client.outbox.append((subscription, message))
             client.wake.set()
@@ -268,6 +378,8 @@ class Dispatcher:
 
         A failed send leaves the messages in flight; ``disconnect`` requeues them.
         """
+        loop = asyncio.get_running_loop()
+        timeout = self._policy.ack_timeout
         try:
             while True:
                 while client.outbox:
@@ -277,16 +389,27 @@ class Dispatcher:
                     # attempt) and the message may since have gone elsewhere.
                     if subscription.unacked.get(message.id) is not message:
                         continue
-                    await connection.send(
-                        Deliver(
-                            queue=message.queue,
-                            id=message.id,
-                            body=message.body,
-                            attempt=message.attempt,
-                        )
+                    self._in_flight[message.id].timer = loop.call_later(
+                        timeout, self._timed_out, subscription, message
                     )
+                    if self._on_deliver is not None:
+                        self._on_deliver(message)
+                    deliver = Deliver(
+                        queue=message.queue,
+                        id=message.id,
+                        body=message.body,
+                        attempt=message.attempt,
+                    )
+                    async with asyncio.timeout(timeout):
+                        await connection.send(deliver)
                 client.wake.clear()
                 await client.wake.wait()
+        except TimeoutError:
+            # The client reads nothing, so it will never answer either. Everything
+            # behind this message is stuck in the outbox with no timer: give it all
+            # back by ending the connection.
+            logger.warning("closing a connection that did not read for %g s", timeout)
+            connection.close()
         except ConnectionError as exc:
             logger.info("stopped delivering to a closed connection: %s", exc)
         except Exception:

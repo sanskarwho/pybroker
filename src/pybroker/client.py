@@ -457,8 +457,13 @@ class Message:
         return await self._client._settle(Ack(rid=self._client._next_rid(), id=self.id))
 
     async def nack(self, *, requeue: bool = True) -> bool:
-        """Give the message back: to the front of its queue, or, if not ``requeue``,
-        dropped (there is no dead-letter queue yet). Returns and raises as ack()."""
+        """Give the message back. Returns and raises as ack().
+
+        With ``requeue`` it is delivered again after a delay that doubles with
+        each attempt, until its attempts run out. Without, or once they have run
+        out, it goes to the dead-letter queue ``<queue>.dlq``, which is read like
+        any other queue. On a dead-letter queue, ``requeue=False`` deletes it.
+        """
         self._mark_settled()
         command = Nack(rid=self._client._next_rid(), id=self.id, requeue=requeue)
         return await self._client._settle(command)

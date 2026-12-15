@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import Counter
+from collections.abc import Callable
 
 import pytest
 from hypothesis import strategies as st
@@ -13,6 +14,7 @@ from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 from pybroker.dispatcher import Dispatcher
 from pybroker.protocol import Deliver, Reply
 from pybroker.queues import Message, UnknownMessageError, new_message_id
+from pybroker.retries import RetryPolicy
 
 
 class FakeConnection:
@@ -57,7 +59,7 @@ def publish(dispatcher: Dispatcher, *ids: str, queue: str = "q") -> None:
 
 @pytest.fixture
 async def dispatcher() -> Dispatcher:
-    return Dispatcher()
+    return Dispatcher(RetryPolicy(base_delay=0))  # retries at once; delays have their own tests
 
 
 # --- delivery and round-robin ---
@@ -259,7 +261,7 @@ async def test_nack_with_requeue_redelivers_first(dispatcher: Dispatcher) -> Non
     assert [(d.id, d.attempt) for d in consumer.sent] == [("a", 1), ("a", 2)]
 
 
-async def test_nack_without_requeue_drops_the_message(
+async def test_nack_without_requeue_dead_letters_the_message(
     dispatcher: Dispatcher, caplog: pytest.LogCaptureFixture
 ) -> None:
     consumer = FakeConnection()
@@ -267,9 +269,9 @@ async def test_nack_without_requeue_drops_the_message(
     publish(dispatcher, "a", "b")
     await settle()
     with caplog.at_level(logging.WARNING, logger="pybroker.dispatcher"):
-        dropped = dispatcher.nack(consumer, "a", requeue=False)
-    assert dropped.id == "a"
-    assert "dropped message a" in caplog.text
+        moved = dispatcher.nack(consumer, "a", requeue=False)
+    assert moved == Message(id="a", queue="q.dlq", body={"n": "a"}, attempt=0)
+    assert "NACK without requeue" in caplog.text
     await settle()
     assert consumer.ids == ["a", "b"]  # "a" never comes back
     dispatcher.ack(consumer, "b")
@@ -387,6 +389,129 @@ async def test_an_unexpected_send_error_closes_the_connection(
     assert "delivery failed" in caplog.text
 
 
+# --- retries, ack timeouts and dead letters ---
+
+
+async def wait_for(condition: Callable[[], bool]) -> None:
+    async with asyncio.timeout(5):
+        while not condition():
+            await asyncio.sleep(0.005)
+
+
+def on_queue(dispatcher: Dispatcher, name: str) -> int:
+    return len(dispatcher.queue(name) or ())
+
+
+async def test_a_nacked_message_waits_before_its_retry() -> None:
+    dispatcher = Dispatcher(RetryPolicy(base_delay=0.1))
+    consumer = FakeConnection()
+    dispatcher.subscribe(consumer, "q", prefetch=1)
+    publish(dispatcher, "a", "b")
+    await settle()
+    dispatcher.nack(consumer, "a", requeue=True)
+    await settle()
+    assert consumer.ids == ["a", "b"]  # "b" does not wait behind the delayed "a"
+    dispatcher.ack(consumer, "b")
+    await wait_for(lambda: len(consumer.sent) == 3)
+    assert (consumer.sent[2].id, consumer.sent[2].attempt) == ("a", 2)
+
+
+async def test_the_last_attempt_goes_to_the_dead_letter_queue() -> None:
+    dispatcher = Dispatcher(RetryPolicy(base_delay=0, max_attempts=2))
+    consumer, undertaker = FakeConnection(), FakeConnection()
+    dispatcher.subscribe(consumer, "q", prefetch=1)
+    dispatcher.subscribe(undertaker, "q.dlq", prefetch=1)
+    publish(dispatcher, "a")
+    for _ in range(2):
+        await settle()
+        dispatcher.nack(consumer, "a", requeue=True)
+    await settle()
+    assert [d.attempt for d in consumer.sent] == [1, 2]
+    assert undertaker.sent == [Deliver(queue="q.dlq", id="a", body={"n": "a"}, attempt=1)]
+
+
+async def test_a_dead_letter_queue_retries_without_limit_and_drops_on_request() -> None:
+    dispatcher = Dispatcher(RetryPolicy(base_delay=0, max_attempts=1))
+    consumer = FakeConnection()
+    dispatcher.subscribe(consumer, "q.dlq", prefetch=1)
+    publish(dispatcher, "a", queue="q.dlq")
+    for _ in range(5):
+        await settle()
+        dispatcher.nack(consumer, "a", requeue=True)
+    await settle()
+    assert consumer.sent[-1].attempt == 6
+    assert dispatcher.nack(consumer, "a", requeue=False) is None
+    assert on_queue(dispatcher, "q.dlq") == 0
+    assert dispatcher.queue("q.dlq.dlq") is None
+
+
+async def test_an_unanswered_message_is_taken_back_and_retried() -> None:
+    dispatcher = Dispatcher(RetryPolicy(ack_timeout=0.05, base_delay=0))
+    silent, other = FakeConnection("silent"), FakeConnection("other")
+    dispatcher.subscribe(silent, "q", prefetch=1)
+    publish(dispatcher, "a")
+    await settle()
+    dispatcher.subscribe(other, "q", prefetch=1)
+    await wait_for(lambda: bool(other.sent))
+    assert other.sent[0].attempt >= 2  # round-robin may offer it to "silent" once more first
+    assert not silent.closed  # it may only be slow
+    with pytest.raises(UnknownMessageError):  # its late ack must not touch the new delivery
+        dispatcher.ack(silent, "a")
+    dispatcher.ack(other, "a")
+    assert on_queue(dispatcher, "q") == 0
+
+
+async def test_an_ack_stops_the_timer(caplog: pytest.LogCaptureFixture) -> None:
+    dispatcher = Dispatcher(RetryPolicy(ack_timeout=0.03))
+    consumer = FakeConnection()
+    dispatcher.subscribe(consumer, "q", prefetch=1)
+    publish(dispatcher, "a")
+    await settle()
+    dispatcher.ack(consumer, "a")
+    await asyncio.sleep(0.08)
+    assert consumer.ids == ["a"] and "no answer" not in caplog.text
+
+
+async def test_a_client_that_never_reads_is_disconnected() -> None:
+    dispatcher = Dispatcher(RetryPolicy(ack_timeout=0.05, base_delay=0))
+    stuck, other = FakeConnection("stuck"), FakeConnection("other")
+    stuck.stalled = True
+    dispatcher.subscribe(stuck, "q", prefetch=3)
+    publish(dispatcher, "1", "2", "3")
+    await wait_for(lambda: stuck.closed)
+    await dispatcher.disconnect(stuck)  # what the server does next
+    dispatcher.subscribe(other, "q", prefetch=3)
+    await wait_for(lambda: len(other.sent) == 3)
+    # Only "1" was being sent. The others were never offered to anyone.
+    assert {d.id: d.attempt for d in other.sent} == {"1": 2, "2": 1, "3": 1}
+
+
+async def test_a_message_that_kills_its_consumers_is_dead_lettered() -> None:
+    dispatcher = Dispatcher(RetryPolicy(max_attempts=3))
+    for _ in range(3):
+        consumer = FakeConnection()
+        dispatcher.subscribe(consumer, "q", prefetch=1)
+        publish(dispatcher, *([] if on_queue(dispatcher, "q") else ["poison"]))
+        await settle()
+        assert consumer.ids == ["poison"]
+        await dispatcher.disconnect(consumer)
+    assert (on_queue(dispatcher, "q"), on_queue(dispatcher, "q.dlq")) == (0, 1)
+
+
+async def test_restoring_a_message_without_attempts_left_dead_letters_it() -> None:
+    moved: list[Message] = []
+    dispatcher = Dispatcher(RetryPolicy(max_attempts=2), on_dead_letter=moved.append)
+    dispatcher.restore(
+        [
+            Message(id="spent", queue="q", body=None, attempt=2),
+            Message(id="fine", queue="q", body=None, attempt=1),
+            Message(id="dead", queue="q.dlq", body=None, attempt=9),
+        ]
+    )
+    assert [m.id for m in moved] == ["spent"]
+    assert (on_queue(dispatcher, "q"), on_queue(dispatcher, "q.dlq")) == (1, 2)
+
+
 # --- property-based: random sequences of operations keep the books balanced ---
 
 QUEUES = ("x", "y")
@@ -403,14 +528,14 @@ class DispatcherMachine(RuleBasedStateMachine):
     def __init__(self) -> None:
         super().__init__()
         self.loop = asyncio.new_event_loop()
-        self.dispatcher = Dispatcher()
+        self.dispatcher = Dispatcher(RetryPolicy(base_delay=0, max_attempts=3))
         self.connections = [FakeConnection(f"c{n}") for n in range(SLOTS)]
         self.prefetch: dict[tuple[int, str], int] = {}  # (slot, queue) -> prefetch
         # The most a subscription may hold. Usually its prefetch, but lowering the
         # prefetch takes nothing back, so until acks catch up it can hold more.
         self.ceiling: dict[tuple[int, str], int] = {}
         self.published: Counter[str] = Counter()  # per queue
-        self.finished: Counter[str] = Counter()  # acked or dropped, per queue
+        self.finished: Counter[str] = Counter()  # acked, per queue
 
     def run(self, coro: object) -> None:
         self.loop.run_until_complete(coro)  # type: ignore[arg-type]
@@ -458,10 +583,9 @@ class DispatcherMachine(RuleBasedStateMachine):
         connection = self.connections[slot]
         if how == "ack":
             self.dispatcher.ack(connection, message.id)
+            self.finished[message.queue] += 1
         else:
             self.dispatcher.nack(connection, message.id, requeue=how == "requeue")
-        if how != "requeue":
-            self.finished[message.queue] += 1
 
     @rule(slot=st.integers(0, SLOTS - 1), owner=st.integers(0, SLOTS - 1))
     def ack_someone_elses(self, slot: int, owner: int) -> None:
@@ -497,7 +621,9 @@ class DispatcherMachine(RuleBasedStateMachine):
             in_flight = queue.in_flight_count if queue else 0
             held = sum(1 for s in range(SLOTS) for m in self.held(s) if m.queue == name)
             assert in_flight == held
-            assert ready + in_flight == self.published[name] - self.finished[name]
+            dead = len(self.dispatcher.queue(f"{name}.dlq") or ())
+            # Never lost: every message not acked is on its queue or its dead-letter queue.
+            assert ready + in_flight + dead == self.published[name] - self.finished[name]
 
     @invariant()
     def no_consumer_gets_a_message_while_at_its_prefetch(self) -> None:

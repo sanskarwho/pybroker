@@ -13,6 +13,8 @@ Points:
     publish.before_add   PUBLISH routed, ADD record not yet appended
     publish.after_add    ADD durable, message not queued, no OK sent
     ack.after_record     ACK record durable, no OK sent
+    dead_letter.before_record  moved in memory, MOVE record not yet appended
+    dead_letter.after_record   MOVE record durable, no OK sent (NACK only)
     wal.torn_write       the writer wrote half of a batch (a torn record)
     wal.powerloss        the writer wrote a batch, then everything not yet
                          fsynced vanishes, as in a power cut

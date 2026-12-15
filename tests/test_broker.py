@@ -14,7 +14,14 @@ from pybroker.config import BrokerConfig
 from pybroker.protocol import Ack, Deliver, Err, JsonValue, Nack, Ok, Publish, Reply, Subscribe
 from pybroker.queues import Message
 from pybroker.server import Connection
-from pybroker.storage import AckRecord, AddRecord, DeliveredRecord, Record, StorageError
+from pybroker.storage import (
+    AckRecord,
+    AddRecord,
+    DeliveredRecord,
+    MoveRecord,
+    Record,
+    StorageError,
+)
 
 
 class FakeConnection:
@@ -61,6 +68,14 @@ class FakeLog:
 
     def delivered(self, message_id: str) -> None:
         self.records.append(DeliveredRecord(message_id))
+
+    def moved(self, message_id: str, queue: str) -> None:
+        self.records.append(MoveRecord(message_id, queue))
+
+    async def flush(self) -> None:
+        await self.gate.wait()
+        if self.error is not None:
+            raise self.error
 
 
 @pytest.fixture
@@ -183,19 +198,49 @@ async def test_deliveries_are_recorded(broker: Broker, log: FakeLog) -> None:
     message_id = await publish(broker)
     consumer = fake()
     await broker.handle(consumer, Subscribe(rid=1, queue="q", prefetch=1))
+    await settle()
     await broker.handle(consumer, Nack(rid=2, id=message_id, requeue=True))
+    await settle()
     deliveries = [r for r in log.records if isinstance(r, DeliveredRecord)]
     assert deliveries == [DeliveredRecord(message_id)] * 2
     # A requeue writes nothing durable: the message is still owed.
     assert not any(isinstance(r, AckRecord) for r in log.records)
 
 
-async def test_nack_without_requeue_writes_an_ack_record(broker: Broker, log: FakeLog) -> None:
+async def test_nack_without_requeue_waits_for_its_move_record(broker: Broker, log: FakeLog) -> None:
     message_id = await publish(broker)
     consumer = fake()
     await broker.handle(consumer, Subscribe(rid=1, queue="q", prefetch=1))
+    log.gate.clear()
+    nacking = asyncio.create_task(
+        broker.handle(consumer, Nack(rid=2, id=message_id, requeue=False))
+    )
+    await settle()
+    assert not nacking.done()
+    log.gate.set()
+    assert await nacking == Ok(rid=2)
+    assert log.records[-1] == MoveRecord(message_id, "q.dlq")
+    assert "q.dlq" in broker.router.queues
+
+
+async def test_nack_without_requeue_on_a_dead_letter_queue_deletes(
+    broker: Broker, log: FakeLog
+) -> None:
+    message_id = await publish(broker, queue="q.dlq")
+    consumer = fake()
+    await broker.handle(consumer, Subscribe(rid=1, queue="q.dlq", prefetch=1))
     assert await broker.handle(consumer, Nack(rid=2, id=message_id, requeue=False)) == Ok(rid=2)
     assert log.durable[-1] == AckRecord(message_id)
+
+
+async def test_a_dead_letter_queue_ignores_the_queue_cap(broker: Broker) -> None:
+    await publish(broker, queue="a")
+    message_id = await publish(broker, queue="b")  # the cap of 2 is now reached
+    consumer = fake()
+    await broker.handle(consumer, Subscribe(rid=1, queue="b", prefetch=1))
+    assert isinstance(await broker.handle(consumer, Nack(2, message_id, requeue=False)), Ok)
+    reply = await broker.handle(consumer, Subscribe(rid=3, queue="b.dlq", prefetch=1))
+    assert reply == Ok(rid=3)
 
 
 async def test_a_refused_ack_writes_nothing(broker: Broker, log: FakeLog) -> None:

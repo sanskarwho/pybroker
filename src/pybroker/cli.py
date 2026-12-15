@@ -23,6 +23,7 @@ from pybroker import __version__
 from pybroker.broker import Broker
 from pybroker.compaction import Compactor
 from pybroker.config import BrokerConfig, FsyncPolicy
+from pybroker.retries import RetryPolicy
 from pybroker.server import Server
 from pybroker.storage import CorruptLogError, DataDirectoryLockedError, open_log
 
@@ -70,6 +71,30 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=_DEFAULTS.compact_after_segments,
         help="compact the log once this many segments are sealed; 0 never (default: %(default)s)",
+    )
+    serve_parser.add_argument(
+        "--ack-timeout",
+        type=float,
+        default=_DEFAULTS.ack_timeout_seconds,
+        help="seconds a consumer may hold a message before it is retried (default: %(default)s)",
+    )
+    serve_parser.add_argument(
+        "--max-attempts",
+        type=int,
+        default=_DEFAULTS.max_delivery_attempts,
+        help="deliveries before a message goes to its dead-letter queue (default: %(default)s)",
+    )
+    serve_parser.add_argument(
+        "--retry-base",
+        type=float,
+        default=_DEFAULTS.retry_base_seconds,
+        help="seconds before the first retry; doubles each time (default: %(default)s)",
+    )
+    serve_parser.add_argument(
+        "--retry-max",
+        type=float,
+        default=_DEFAULTS.retry_max_seconds,
+        help="longest wait before a retry, in seconds (default: %(default)s)",
     )
     return parser
 
@@ -150,7 +175,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             fsync_interval_seconds=args.fsync_interval,
             segment_bytes=args.segment_bytes,
             compact_after_segments=args.compact_after,
+            ack_timeout_seconds=args.ack_timeout,
+            max_delivery_attempts=args.max_attempts,
+            retry_base_seconds=args.retry_base,
+            retry_max_seconds=args.retry_max,
         )
+        try:
+            RetryPolicy.from_config(config)
+        except ValueError as exc:
+            parser.error(str(exc))
         try:
             return asyncio.run(serve(config))
         except KeyboardInterrupt:
