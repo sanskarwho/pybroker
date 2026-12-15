@@ -1,4 +1,4 @@
-"""Command-line entry point: ``pybroker serve``.
+"""Command-line entry point: ``pybroker serve`` and ``pybroker stats``.
 
 Start-up order matters: lock the data directory, recover the log, put the
 recovered messages back on their queues, and only then start listening. A
@@ -6,15 +6,18 @@ client can never see a half-recovered broker.
 
 Exit codes: 0 after a clean stop, 1 if the write-ahead log failed while
 running, 2 if the broker refused to start (corrupt log, directory in use).
+``stats`` exits with 1 if it cannot get an answer.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import signal
+import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import get_args
@@ -22,11 +25,13 @@ from typing import get_args
 from pybroker import __version__
 from pybroker.backpressure import Limits
 from pybroker.broker import Broker
+from pybroker.client import Client, ClientError
 from pybroker.compaction import Compactor
 from pybroker.config import BrokerConfig, FsyncPolicy
 from pybroker.retries import RetryPolicy
 from pybroker.router import Router
 from pybroker.server import Server
+from pybroker.stats import format_stats
 from pybroker.storage import CorruptLogError, DataDirectoryLockedError, open_log
 
 logger = logging.getLogger(__name__)
@@ -122,6 +127,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=_DEFAULTS.max_pending_bytes,
         help="refuse publishes once all messages held reach this size (default: %(default)s)",
     )
+
+    stats_parser = subcommands.add_parser("stats", help="show what a running broker is doing")
+    stats_parser.add_argument("--host", default=_DEFAULTS.host)
+    stats_parser.add_argument("--port", type=int, default=_DEFAULTS.port)
+    stats_parser.add_argument("--json", action="store_true", help="print one JSON object")
+    stats_parser.add_argument(
+        "--watch",
+        type=float,
+        metavar="SECONDS",
+        help="repeat this often, with rates per second, until Ctrl+C",
+    )
     return parser
 
 
@@ -185,6 +201,29 @@ async def _until_stopped(stop: asyncio.Event, broken: asyncio.Event) -> None:
             task.cancel()
 
 
+async def show_stats(
+    host: str, port: int, *, as_json: bool = False, watch: float | None = None
+) -> int:
+    """Print the stats of the broker at ``host:port`` once, or every ``watch`` seconds."""
+    before = None
+    try:
+        async with await Client.connect(host, port) as client:
+            while True:
+                now = await client.stats()
+                text = json.dumps(now) if as_json else format_stats(now, before)
+                sys.stdout.write(text + "\n")
+                sys.stdout.flush()
+                if watch is None:
+                    return 0
+                before = now
+                await asyncio.sleep(watch)
+                if not as_json:
+                    sys.stdout.write("\n")
+    except (OSError, ClientError) as exc:
+        sys.stderr.write(f"pybroker: no answer from {host}:{port}: {exc}\n")
+        return 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -224,6 +263,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         except KeyboardInterrupt:
             # asyncio.run has cancelled serve(), whose finally blocks closed the
             # server and flushed the log before this was raised.
+            return EXIT_OK
+
+    if args.command == "stats":
+        if args.watch is not None and not args.watch > 0:
+            parser.error("--watch must be above 0")
+        try:
+            return asyncio.run(
+                show_stats(args.host, args.port, as_json=args.json, watch=args.watch)
+            )
+        except KeyboardInterrupt:
             return EXIT_OK
 
     parser.print_help()

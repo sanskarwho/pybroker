@@ -242,7 +242,14 @@ class Unbind:
     pattern: str
 
 
-Command: TypeAlias = Hello | Publish | Subscribe | Ack | Nack | PublishTopic | Bind | Unbind
+@dataclass(frozen=True)
+class Stats:
+    """Ask what the broker is doing. Changes nothing."""
+
+    rid: int
+
+
+Command: TypeAlias = Hello | Publish | Subscribe | Ack | Nack | PublishTopic | Bind | Unbind | Stats
 
 
 # These are by the broker
@@ -250,13 +257,15 @@ Command: TypeAlias = Hello | Publish | Subscribe | Ack | Nack | PublishTopic | B
 class Ok:
     """The command ``rid`` succeeded.
 
-    ``id`` is set for PUBLISH, ``version`` for HELLO, ``queues`` for PUBLISH_TOPIC.
+    ``id`` is set for PUBLISH, ``version`` for HELLO, ``queues`` for PUBLISH_TOPIC
+    and ``stats`` for STATS.
     """
 
     rid: int
     id: str | None = None
     version: int | None = None
     queues: int | None = None
+    stats: dict[str, JsonValue] | None = None
 
 
 @dataclass(frozen=True)
@@ -394,6 +403,13 @@ def _str(obj: dict[str, Any], key: str) -> str:
     return value
 
 
+def _object(obj: dict[str, Any], key: str) -> dict[str, JsonValue]:
+    value = obj[key]
+    if not isinstance(value, dict):
+        raise _bad(f"{key} must be an object")
+    return value
+
+
 def _name(obj: dict[str, Any], key: str) -> str:
     """A queue name or message id: 1-255 characters from [A-Za-z0-9._-], not all dots."""
     value = _str(obj, key)
@@ -510,6 +526,11 @@ def _decode_nack(obj: dict[str, Any]) -> Nack:
     return Nack(rid=_rid(obj), id=_name(obj, "id"), requeue=_bool(obj, "requeue"))
 
 
+def _decode_stats(obj: dict[str, Any]) -> Stats:
+    _check_keys(obj, "STATS", {"rid"})
+    return Stats(rid=_rid(obj))
+
+
 _COMMAND_DECODERS: dict[str, Callable[[dict[str, Any]], Command]] = {
     "HELLO": _decode_hello,
     "PUBLISH": _decode_publish,
@@ -519,6 +540,7 @@ _COMMAND_DECODERS: dict[str, Callable[[dict[str, Any]], Command]] = {
     "PUBLISH_TOPIC": _decode_publish_topic,
     "BIND": _decode_bind,
     "UNBIND": _decode_unbind,
+    "STATS": _decode_stats,
 }
 
 
@@ -585,6 +607,8 @@ def encode_command(command: Command) -> bytes:
                 "queue": command.queue,
                 "pattern": command.pattern,
             }
+        case Stats():
+            obj = {"cmd": "STATS", "rid": command.rid}
         case _:
             assert_never(command)
     return _dumps(obj)
@@ -594,12 +618,13 @@ def encode_command(command: Command) -> bytes:
 
 
 def _decode_ok(obj: dict[str, Any]) -> Ok:
-    _check_keys(obj, "OK", {"rid"}, {"id", "version", "queues"})
+    _check_keys(obj, "OK", {"rid"}, {"id", "version", "queues", "stats"})
     return Ok(
         rid=_rid(obj),
         id=_name(obj, "id") if "id" in obj else None,
         version=_int(obj, "version", minimum=0, maximum=MAX_RID) if "version" in obj else None,
         queues=_int(obj, "queues", minimum=0, maximum=MAX_RID) if "queues" in obj else None,
+        stats=_object(obj, "stats") if "stats" in obj else None,
     )
 
 
@@ -653,6 +678,8 @@ def encode_reply(reply: Reply) -> bytes:
                 obj["version"] = reply.version
             if reply.queues is not None:
                 obj["queues"] = reply.queues
+            if reply.stats is not None:
+                obj["stats"] = reply.stats
         case Err():
             obj = {
                 "cmd": "ERR",

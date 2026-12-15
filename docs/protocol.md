@@ -48,6 +48,7 @@ between. The broker does not require rids to be unique; that is the client's bus
 | `PUBLISH_TOPIC` | `rid`, `topic`, `body`, optional `delay_ms` | `OK` with `queues`, the number of copies stored |
 | `BIND` | `rid`, `queue`, `pattern` | `OK` |
 | `UNBIND` | `rid`, `queue`, `pattern` | `OK` |
+| `STATS` | `rid` | `OK` with `stats`, an object described below |
 
 - `HELLO` must be the first command on a connection. It is how a future version 2 broker and a
   version 1 client find out they cannot talk, instead of misreading each other. Any other command
@@ -102,9 +103,22 @@ Example:
 
 | Message | Fields | Meaning |
 |---|---|---|
-| `OK` | `rid`, plus `id` (for `PUBLISH`), `version` (for `HELLO`) or `queues` (for `PUBLISH_TOPIC`) | The command succeeded. |
+| `OK` | `rid`, plus `id` (for `PUBLISH`), `version` (for `HELLO`) `queues` (for `PUBLISH_TOPIC`) or `stats` (for `STATS`) | The command succeeded. |
 | `ERR` | `rid` (or `null`), `code`, `message`, `fatal` | The command failed. See below. |
 | `DELIVER` | `queue`, `id`, `body`, `attempt` (starts at 1), and `topic` if it was published to one | A message for a subscriber. Answer with `ACK` or `NACK`. Has no `rid`: it answers no command. |
+
+### The `stats` object
+
+| Field | Meaning |
+|---|---|
+| `uptime_seconds` | Since the broker started. If it went down, the broker restarted and the totals began again at 0 |
+| `pending_bytes`, `max_pending_bytes` | What the messages held count for, and the limit |
+| `queue_count`, `binding_count` | How many exist |
+| `totals` | Since start-up: `published` (one per copy), `delivered`, `redelivered`, `acked`, `dead_lettered`, `refused` |
+| `queues` | Up to 1000 objects, most messages first: `name`, `ready`, `in_flight`, `delayed`, `consumers` |
+
+New fields may be added, so a reader should ignore ones it does not know
+([ADR 0015](decisions/0015-stats-command.md)).
 
 ## Validation
 

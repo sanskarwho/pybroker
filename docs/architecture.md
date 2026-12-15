@@ -170,6 +170,14 @@ record without waiting.
 The handler sees the log through a small `Log` protocol (`write`, `delivered`, `moved`, `flush`), so its unit
 tests use a fake and need no disk.
 
+## Stats
+
+`src/pybroker/stats.py` holds the counters and formats them for `pybroker stats`. The command handler
+counts each event and answers `STATS` with a snapshot
+([ADR 0015](decisions/0015-stats-command.md)). The broker only counts; a reader who wants a rate asks
+twice. A crash resets the totals to zero, which loses nothing anyone relies on. Queue lengths are read
+from the queues themselves, so they are right again as soon as recovery is done.
+
 ## Dispatcher
 
 Built in `src/pybroker/dispatcher.py`. It owns the queues and decides which consumer gets each

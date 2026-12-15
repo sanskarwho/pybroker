@@ -74,6 +74,7 @@ from pybroker.protocol import (
     Publish,
     PublishTopic,
     Reply,
+    Stats,
     Subscribe,
     Unbind,
     decode_reply,
@@ -268,6 +269,15 @@ class Client:
     async def unbind(self, queue: str, pattern: str) -> None:
         """Undo ``bind``. Messages already on the queue stay. Harmless if not bound."""
         await self._call(Unbind(rid=self._next_rid(), queue=queue, pattern=pattern))
+
+    async def stats(self) -> dict[str, JsonValue]:
+        """What the broker is doing: totals since it started, and each queue's state.
+
+        The fields are listed in docs/protocol.md. Totals only go up until the
+        broker restarts; for a rate, ask twice and divide the difference.
+        """
+        ok = await self._call(Stats(rid=self._next_rid()))
+        return ok.stats or {}
 
     async def subscribe(self, queue: str, *, prefetch: int = DEFAULT_PREFETCH) -> Subscription:
         """Start receiving messages from ``queue``; returns once the broker agreed.

@@ -39,6 +39,7 @@ from pybroker.protocol import (
     Publish,
     PublishTopic,
     Reply,
+    Stats,
     Subscribe,
     Unbind,
     decode_command,
@@ -92,11 +93,17 @@ commands: st.SearchStrategy[Command] = st.one_of(
     st.builds(PublishTopic, rid=rids, topic=topics, body=json_values),
     st.builds(Bind, rid=rids, queue=names, pattern=patterns),
     st.builds(Unbind, rid=rids, queue=names, pattern=patterns),
+    st.builds(Stats, rid=rids),
 )
 
 replies: st.SearchStrategy[Reply] = st.one_of(
     st.builds(
-        Ok, rid=rids, id=st.none() | names, version=st.none() | st.just(1), queues=st.none() | rids
+        Ok,
+        rid=rids,
+        id=st.none() | names,
+        version=st.none() | st.just(1),
+        queues=st.none() | rids,
+        stats=st.none() | st.dictionaries(utf8_text, json_values, max_size=3),
     ),
     st.builds(Err, rid=st.none() | rids, code=utf8_text, message=utf8_text, fatal=st.booleans()),
     st.builds(
