@@ -7,7 +7,7 @@ docs/architecture.md.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -24,6 +24,15 @@ class BrokerConfig:
     host: str = "127.0.0.1"
     port: int = 5555  # use 0 in tests to let the OS pick a free port
     data_dir: Path = Path("data")
+    # Security (ADR 0016). With a token, every client must send it in its HELLO. With a
+    # certificate, the port speaks only TLS. Both are off by default, for a local broker.
+    auth_token: str | None = field(default=None, repr=False)
+    tls_certificate: Path | None = None
+    tls_key: Path | None = None
+    # How long a new connection may take to send its HELLO, so that clients that connect
+    # and say nothing cannot use up the connections.
+    hello_timeout_seconds: float = 10.0
+    max_connections: int = 1000
     fsync: FsyncPolicy = "always"
     # With fsync="batch": the longest a write waits before an fsync makes it durable.
     fsync_interval_seconds: float = 0.005

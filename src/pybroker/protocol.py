@@ -29,7 +29,7 @@ import math
 import re
 import struct
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, TypeAlias, assert_never
 
 # ">I" = big-endian ("network order") unsigned 32-bit integer.
@@ -149,6 +149,8 @@ MAX_NAME_LENGTH = 255
 # "this/parent directory".
 _NAME_RE = re.compile(rf"[A-Za-z0-9._-]{{1,{MAX_NAME_LENGTH}}}")
 
+MAX_TOKEN_LENGTH = 1024
+
 # Topics and patterns are dot-separated words (ADR 0014). The limit on words bounds
 # the work of matching one topic against one pattern.
 MAX_TOPIC_WORDS = 16
@@ -160,10 +162,15 @@ JsonValue: TypeAlias = "None | bool | int | float | str | list[JsonValue] | dict
 
 @dataclass(frozen=True)
 class Hello:
-    """First command on a connection: says which protocol version the client speaks."""
+    """First command on a connection: the protocol version, and who is asking.
+
+    ``token`` is needed if the broker was given one (ADR 0016). It is left out of
+    ``repr`` so that it cannot end up in a log.
+    """
 
     rid: int
     version: int = PROTOCOL_VERSION
+    token: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -469,7 +476,7 @@ def _cmd(obj: dict[str, Any]) -> str:
 
 
 def _decode_hello(obj: dict[str, Any]) -> Hello:
-    _check_keys(obj, "HELLO", {"rid", "version"})
+    _check_keys(obj, "HELLO", {"rid", "version"}, {"token"})
     rid = _rid(obj)
     version = _int(obj, "version", minimum=0, maximum=MAX_RID)
     if version not in SUPPORTED_VERSIONS:
@@ -479,7 +486,10 @@ def _decode_hello(obj: dict[str, Any]) -> Hello:
             f"version {version} is not supported (supported: {sorted(SUPPORTED_VERSIONS)})",
             fatal=True,
         )
-    return Hello(rid=rid, version=version)
+    token = _str(obj, "token") if "token" in obj else None
+    if token is not None and len(token) > MAX_TOKEN_LENGTH:
+        raise _bad(f"token is longer than {MAX_TOKEN_LENGTH} characters")
+    return Hello(rid=rid, version=version, token=token)
 
 
 def _decode_publish(obj: dict[str, Any]) -> Publish:
@@ -580,6 +590,8 @@ def encode_command(command: Command) -> bytes:
     match command:
         case Hello():
             obj = {"cmd": "HELLO", "rid": command.rid, "version": command.version}
+            if command.token is not None:
+                obj["token"] = command.token
         case Publish():
             obj = {
                 "cmd": "PUBLISH",

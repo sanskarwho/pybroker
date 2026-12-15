@@ -18,11 +18,14 @@ TCP is a stream of bytes with no built-in message boundaries, so every message i
 
 - The receiver reads exactly 4 bytes, then exactly that many more, then decodes. A frame split
   across several TCP packets is reassembled; several frames in one packet are separated.
+- Until `HELLO` has succeeded, the limit is 16 KiB.
 - The length counts the body only. It must be at least 1 and at most `max_frame_bytes`
   (default 1 MiB, set in `BrokerConfig`). The limit is checked **before** the body is read, so a
   client cannot make the broker allocate a huge buffer by lying in the header.
 - The stream ending between frames is a normal disconnect. The stream ending partway through a
   frame means the peer died mid-write: the partial frame is discarded, never half-used.
+
+With TLS turned on, the same frames travel inside a TLS connection, and the port accepts nothing else.
 
 ## Message format
 
@@ -40,7 +43,7 @@ between. The broker does not require rids to be unique; that is the client's bus
 
 | Command | Fields | Success reply |
 |---|---|---|
-| `HELLO` | `rid`, `version` (must be `1`) | `OK` with `version` |
+| `HELLO` | `rid`, `version` (must be `1`), optional `token` | `OK` with `version` |
 | `PUBLISH` | `rid`, `queue`, `body`, optional `id` and `delay_ms` (0 to 31536000000) | `OK` with the message `id` |
 | `SUBSCRIBE` | `rid`, `queue`, `prefetch` (1 to 65535) | `OK`, then `DELIVER` frames arrive |
 | `ACK` | `rid`, `id` | `OK` |
@@ -148,6 +151,9 @@ Decoding is strict. A message that breaks any of these rules is rejected:
 | `BAD_FRAME` | yes | The frame length is 0. |
 | `FRAME_TOO_LARGE` | yes | The frame length is over `max_frame_bytes`. |
 | `UNSUPPORTED_VERSION` | yes | `HELLO` asked for a version the broker does not speak. |
+| `AUTH_FAILED` | yes | The broker requires a token and `HELLO` had none or a wrong one ([ADR 0016](decisions/0016-tls-and-a-shared-token.md)). |
+| `HELLO_TIMEOUT` | yes | The client did not complete a `HELLO` in time (10 s by default). |
+| `TOO_MANY_CONNECTIONS` | yes | The broker already serves `max_connections` clients. |
 | `HELLO_REQUIRED` | yes | A command other than `HELLO` came first. It was not carried out. |
 | `BAD_JSON` | no | The body is not UTF-8, not JSON, not an object, or breaks a JSON rule above. |
 | `UNKNOWN_COMMAND` | no | `cmd` names no known command. |
@@ -190,5 +196,4 @@ could not (for example, the body was not JSON).
 ## Not in v1
 
 - Binary bodies (use base64 inside a JSON string for now).
-- Authentication and TLS (roadmap, layer 3).
 - Using producer `id`s for de-duplication (accepted on the wire, not acted on yet).

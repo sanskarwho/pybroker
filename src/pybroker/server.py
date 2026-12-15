@@ -2,6 +2,7 @@
 
 Responsibility:
     - Listen on a TCP port and accept many clients at once (asyncio).
+    - Speak TLS if configured, and check each client's token (ADR 0016).
     - Read frames from each connection, require HELLO, hand every other command
       to a CommandHandler, and write the reply back.
     - Tell the handler when a connection ends, so unacked messages can be returned.
@@ -36,8 +37,13 @@ from pybroker.protocol import (
     encode_reply,
     read_frame,
 )
+from pybroker.security import is_loopback, server_tls, token_matches
 
 logger = logging.getLogger(__name__)
+
+# The largest frame read from a client that has not been let in yet. Big enough for
+# a HELLO with the longest token, in which each character can take several bytes.
+_MAX_HELLO_BYTES = 16 * 1024
 
 # After a fatal ERR, how long to keep discarding the client's input before closing.
 _LINGER_SECONDS = 1.0
@@ -122,9 +128,19 @@ class Server:
 
     async def start(self) -> None:
         self._closing = False
+        config = self._config
+        tls = None
+        if config.tls_certificate is not None:
+            tls = server_tls(config.tls_certificate, config.tls_key)
         self._server = await asyncio.start_server(
-            self._accept, self._config.host, self._config.port
+            self._accept,
+            config.host,
+            config.port,
+            ssl=tls,
+            ssl_handshake_timeout=config.hello_timeout_seconds if tls else None,
         )
+        if config.auth_token is not None and tls is None and not is_loopback(config.host):
+            logger.warning("tokens and messages cross the network unencrypted; set up TLS")
         logger.info("listening on %s:%s", self._config.host, self.port)
 
     async def close(self) -> None:
@@ -178,6 +194,28 @@ class Server:
                 logger.exception("handler failed while disconnecting %s", connection.peer)
             await _close(writer)
 
+    def _greet(self, command: Hello) -> Ok:
+        """Let the client in, or raise a fatal ProtocolError."""
+        expected = self._config.auth_token
+        if expected is not None and not token_matches(expected, command.token):
+            # The same answer for a missing and a wrong token.
+            raise ProtocolError(
+                "AUTH_FAILED", "a valid token is required", fatal=True, rid=command.rid
+            )
+        return Ok(rid=command.rid, version=command.version)
+
+    async def _read_command(
+        self, reader: asyncio.StreamReader, hello_deadline: float | None
+    ) -> bytes | None:
+        config = self._config
+        if hello_deadline is None:
+            return await read_frame(reader, config.max_frame_bytes)
+        try:
+            async with asyncio.timeout_at(hello_deadline):
+                return await read_frame(reader, min(_MAX_HELLO_BYTES, config.max_frame_bytes))
+        except TimeoutError:
+            raise ProtocolError("HELLO_TIMEOUT", "no HELLO arrived in time", fatal=True) from None
+
     async def _converse(self, connection: Connection, reader: asyncio.StreamReader) -> bool:
         """Handle one command at a time, so replies and effects keep the client's order.
 
@@ -186,28 +224,39 @@ class Server:
         with no reply: the command may have half happened, so an ERR saying it
         failed could be a lie. The client must treat the outcome as unknown.
         """
-        greeted = False
+        # Set until the client has said HELLO. One deadline for all its attempts, or a
+        # client could stay for ever by sending a bad frame now and then.
+        hello_deadline: float | None = (
+            asyncio.get_running_loop().time() + self._config.hello_timeout_seconds
+        )
+        if len(self._tasks) > self._config.max_connections:
+            logger.warning("refusing %s: too many connections", connection.peer)
+            error = ProtocolError("TOO_MANY_CONNECTIONS", "try again later", fatal=True)
+            await connection.send(Err.from_error(error))
+            return True
         while True:
             reply: Ok | Err
             try:
-                body = await read_frame(reader, self._config.max_frame_bytes)
+                body = await self._read_command(reader, hello_deadline)
                 if body is None:
                     return False
                 command = decode_command(body)
-                if not greeted and not isinstance(command, Hello):
+                if hello_deadline is not None and not isinstance(command, Hello):
                     raise ProtocolError(
                         "HELLO_REQUIRED",
                         "the first command on a connection must be HELLO",
                         fatal=True,
                         rid=command.rid,
                     )
+                if isinstance(command, Hello):
+                    reply = self._greet(command)
+                    hello_deadline = None
             except ProtocolError as exc:
+                if exc.code == "AUTH_FAILED":
+                    logger.warning("refusing %s: no valid token", connection.peer)
                 reply = Err.from_error(exc)
             else:
-                if isinstance(command, Hello):
-                    greeted = True
-                    reply = Ok(rid=command.rid, version=command.version)
-                else:
+                if not isinstance(command, Hello):
                     try:
                         reply = await self._handler.handle(connection, command)
                     except Exception as exc:

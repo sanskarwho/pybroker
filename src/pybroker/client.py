@@ -44,8 +44,8 @@ truth. If this process dies, the broker sees the connection close and requeues
 what it had handed us. If the broker dies, every command waiting for a reply
 fails with ``OutcomeUnknownError``.
 
-Deliberately not here: automatic reconnect (ADR 0008 explains why), TLS, and
-producer de-duplication.
+Deliberately not here: automatic reconnect (ADR 0008 explains why) and producer
+de-duplication.
 """
 
 from __future__ import annotations
@@ -54,6 +54,7 @@ import asyncio
 import itertools
 import logging
 import math
+import ssl
 from collections import deque
 from types import TracebackType
 
@@ -189,20 +190,26 @@ class Client:
         connect_timeout: float = DEFAULT_TIMEOUT_SECONDS,
         command_timeout: float = DEFAULT_TIMEOUT_SECONDS,
         max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+        token: str | None = None,
+        tls: ssl.SSLContext | None = None,
     ) -> Client:
         """Open a connection and complete the HELLO handshake.
 
-        Raises OSError (including TimeoutError) if the broker cannot be reached,
-        and BrokerError if it refuses the handshake, for example with
-        ``UNSUPPORTED_VERSION``. A failed handshake leaves nothing open.
+        ``token`` is the shared secret, if the broker requires one. ``tls`` turns on
+        TLS: use ``ssl.create_default_context()``, with ``cafile=`` for a private
+        certificate. Never send a token without TLS outside your own machine.
+
+        Raises OSError (including TimeoutError) if the broker cannot be reached or its
+        certificate is not trusted, and BrokerError if it refuses the handshake, for
+        example with ``AUTH_FAILED``. A failed handshake leaves nothing open.
         """
         async with asyncio.timeout(connect_timeout):
-            reader, writer = await asyncio.open_connection(host, port)
+            reader, writer = await asyncio.open_connection(host, port, ssl=tls)
         client = cls(
             reader, writer, command_timeout=command_timeout, max_frame_bytes=max_frame_bytes
         )
         try:
-            ok = await client._call(Hello(rid=client._next_rid()))
+            ok = await client._call(Hello(rid=client._next_rid(), token=token))
             if ok.version != PROTOCOL_VERSION:
                 raise ClientError(f"broker answered HELLO with version {ok.version!r}")
         except BaseException:

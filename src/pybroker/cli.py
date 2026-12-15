@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import signal
+import ssl
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -30,6 +31,7 @@ from pybroker.compaction import Compactor
 from pybroker.config import BrokerConfig, FsyncPolicy
 from pybroker.retries import RetryPolicy
 from pybroker.router import Router
+from pybroker.security import client_tls, read_token, server_tls
 from pybroker.server import Server
 from pybroker.stats import format_stats
 from pybroker.storage import CorruptLogError, DataDirectoryLockedError, open_log
@@ -104,6 +106,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="longest wait before a retry, in seconds (default: %(default)s)",
     )
     serve_parser.add_argument(
+        "--max-connections",
+        type=int,
+        default=_DEFAULTS.max_connections,
+        help="refuse more clients than this (default: %(default)s)",
+    )
+    serve_parser.add_argument(
         "--max-queues",
         type=int,
         default=_DEFAULTS.max_queues,
@@ -138,7 +146,29 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="repeat this often, with rates per second, until Ctrl+C",
     )
+    _add_security_arguments(serve_parser, client=False)
+    _add_security_arguments(stats_parser, client=True)
     return parser
+
+
+def _add_security_arguments(parser: argparse.ArgumentParser, *, client: bool) -> None:
+    parser.add_argument(
+        "--auth-token-file",
+        type=Path,
+        metavar="FILE",
+        help="file with the secret that "
+        + ("the broker requires" if client else "every client must send"),
+    )
+    if client:
+        parser.add_argument("--tls", action="store_true", help="connect with TLS")
+        parser.add_argument(
+            "--tls-ca", type=Path, metavar="FILE", help="certificate to trust; implies --tls"
+        )
+    else:
+        parser.add_argument(
+            "--tls-cert", type=Path, metavar="FILE", help="certificate; makes the port TLS only"
+        )
+        parser.add_argument("--tls-key", type=Path, metavar="FILE", help="its private key")
 
 
 async def serve(
@@ -202,12 +232,18 @@ async def _until_stopped(stop: asyncio.Event, broken: asyncio.Event) -> None:
 
 
 async def show_stats(
-    host: str, port: int, *, as_json: bool = False, watch: float | None = None
+    host: str,
+    port: int,
+    *,
+    as_json: bool = False,
+    watch: float | None = None,
+    token: str | None = None,
+    tls: ssl.SSLContext | None = None,
 ) -> int:
     """Print the stats of the broker at ``host:port`` once, or every ``watch`` seconds."""
     before = None
     try:
-        async with await Client.connect(host, port) as client:
+        async with await Client.connect(host, port, token=token, tls=tls) as client:
             while True:
                 now = await client.stats()
                 text = json.dumps(now) if as_json else format_stats(now, before)
@@ -227,6 +263,18 @@ async def show_stats(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    token = None
+    try:
+        if getattr(args, "auth_token_file", None) is not None:
+            token = read_token(args.auth_token_file)
+        if getattr(args, "tls_cert", None) is not None:
+            server_tls(args.tls_cert, args.tls_key)  # fail now, not once it is running
+        elif getattr(args, "tls_key", None) is not None:
+            raise ValueError("--tls-key needs --tls-cert")
+        if getattr(args, "tls_ca", None) is not None:
+            client_tls(args.tls_ca)
+    except (OSError, ValueError) as exc:  # ssl.SSLError is an OSError
+        parser.error(f"security settings: {exc}")
 
     if args.command == "serve":
         logging.basicConfig(
@@ -245,6 +293,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             retry_base_seconds=args.retry_base,
             retry_max_seconds=args.retry_max,
             max_queues=args.max_queues,
+            auth_token=token,
+            tls_certificate=args.tls_cert,
+            tls_key=args.tls_key,
+            max_connections=args.max_connections,
             max_bindings=args.max_bindings,
             max_queue_messages=args.max_queue_messages,
             max_pending_bytes=args.max_pending_bytes,
@@ -270,7 +322,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("--watch must be above 0")
         try:
             return asyncio.run(
-                show_stats(args.host, args.port, as_json=args.json, watch=args.watch)
+                show_stats(
+                    args.host,
+                    args.port,
+                    as_json=args.json,
+                    watch=args.watch,
+                    token=token,
+                    tls=client_tls(args.tls_ca) if args.tls or args.tls_ca else None,
+                )
             )
         except KeyboardInterrupt:
             return EXIT_OK

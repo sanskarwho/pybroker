@@ -105,6 +105,19 @@ When consumers fall too far behind, `publish()` raises `QueueFullError` instead 
 broker run out of memory. Nothing was stored, so wait and try again
 ([ADR 0012](docs/decisions/0012-refuse-publishes-when-full.md)).
 
+To use it over a network, turn on TLS and a shared token
+([ADR 0016](docs/decisions/0016-tls-and-a-shared-token.md)):
+
+```
+python -c "import secrets; print(secrets.token_urlsafe(32))" > token
+pybroker serve --host 0.0.0.0 --tls-cert cert.pem --tls-key key.pem --auth-token-file token
+```
+
+```python
+tls = ssl.create_default_context(cafile="cert.pem")
+client = await Client.connect("broker.example", 5555, token=token, tls=tls)
+```
+
 See what it is doing, with rates per second ([ADR 0015](docs/decisions/0015-stats-command.md)):
 
 ```
