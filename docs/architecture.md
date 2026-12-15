@@ -2,8 +2,8 @@
 
 Status: **in progress.** The wire protocol, the network server, the router, the queues, the
 dispatcher, the write-ahead log with compaction and the client library are built, and
-`pybroker serve` runs a durable broker that retries and dead-letters failed messages.
-Backpressure is next. Update this file as each piece
+`pybroker serve` runs a durable broker that retries and dead-letters failed messages
+and refuses publishes when it is full. Update this file as each piece
 lands, and record any changed decision as an ADR in `docs/decisions/`.
 
 ## Components
@@ -110,11 +110,8 @@ record, in log order, with `attempt` set to the number of its `DELIVERED` record
 state is deliberately not saved, so after a restart every unacked message is ready again (the
 "after delivery, before the consumer acks" row of the crash table below).
 
-Known gaps:
-
-- **No limit on queue length.** A producer faster than its consumers grows memory until the
-  broker dies. This belongs to the producer backpressure feature, which will choose between
-  refusing and slowing the producer.
+Limits on how much may wait are not enforced here but before a message is stored; see
+[Backpressure](#backpressure).
 
 ## Command handler
 
@@ -123,13 +120,13 @@ with. For each command it calls the router and then the dispatcher:
 
 | Command | Does | Reply |
 |---|---|---|
-| `PUBLISH` | `router.route`, give the message a new id, write `ADD` and wait, `dispatcher.publish` | `OK` with the id |
+| `PUBLISH` | Reserve room (`limits.reserve`), `router.route`, give the message a new id, write `ADD` and wait, `dispatcher.publish` | `OK` with the id |
 | `SUBSCRIBE` | `router.declare`, `dispatcher.subscribe` | `OK` |
 | `ACK` | `dispatcher.ack`, write `ACK` and wait | `OK` |
 | `NACK` | `dispatcher.nack`; without requeue, wait for the `MOVE` (or `ACK`) record | `OK` |
 
-`QueueLimitError` and `UnknownMessageError` become a non-fatal `ERR` with the command's `rid`.
-Both are raised before anything changes, so "failed" is the whole truth and the connection
+`QueueLimitError`, `QueueFullError` and `UnknownMessageError` become a non-fatal `ERR` with the command's `rid`.
+They are raised before anything is stored, so "failed" is the whole truth and the connection
 carries on. Any other exception, including a failed log (`StorageError`), propagates, so the
 server closes the connection without a reply.
 
@@ -247,6 +244,39 @@ message cannot use up its attempts without being sent.
 
 Known gaps: the reason for a dead letter is only in the broker's log output, and delayed messages
 (publish now, deliver later) are a separate feature.
+
+### Backpressure
+
+Two limits keep the broker's memory bounded. **Prefetch** limits what the broker sends a consumer.
+**`Limits`** in `src/pybroker/backpressure.py` limits what producers can pile up: messages per
+queue (`max_queue_messages`) and bytes in total (`max_pending_bytes`). Past either, `PUBLISH` gets
+the non-fatal error `QUEUE_FULL` and nothing is stored
+([ADR 0012](decisions/0012-refuse-publishes-when-full.md)).
+
+Refusing is better than pausing the connection. Commands on a connection are handled in order, so a
+paused publish would hold up the `ACK`s behind it, and acks are what makes room.
+
+Room is reserved before the log write and given back if the write fails. Recovered messages and
+moves to a dead-letter queue always count and are never refused.
+
+A refused publish is safe to repeat, because nothing happened:
+
+```python
+delay = 0.1
+while True:
+    try:
+        await client.publish("emails", body)
+        break
+    except QueueFullError:
+        await asyncio.sleep(delay)  # or slow down whatever produces the messages
+        delay = min(delay * 2, 5)
+```
+
+**If the broker crashes**, the counts are lost and rebuilt from the recovered messages, so a full
+broker comes back full. It never drops a stored message to get under a limit.
+
+Known gaps: the byte limit counts JSON, and nested bodies use several times that in memory (measured
+in ADR 0012); a dead-letter queue nobody reads uses up the limit; connections are not limited.
 
 ## Storage: the write-ahead log
 
@@ -412,6 +442,7 @@ What each outcome means to the caller ([ADR 0008](decisions/0008-client-errors-t
 | Outcome | Meaning | What the application does |
 |---|---|---|
 | Returns | The broker confirmed | Carry on |
+| `QueueFullError` | Refused: the broker is full; nothing happened | Wait and publish again; no duplicate possible |
 | `BrokerError`, not fatal (`QUEUE_LIMIT`, `BAD_FIELD`) | Refused; nothing happened | Fix the input; the connection still works |
 | `BrokerError`, fatal | The broker is closing the connection | Connect again, or give up (a version mismatch will not fix itself) |
 | `ConnectionLostError` (exactly) | Never sent | Retry on a new connection; no duplicate possible |

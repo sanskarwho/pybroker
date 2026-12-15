@@ -83,6 +83,10 @@ A message that fails (a `nack()`, no ack within 30 s, or a lost consumer) is ret
 delays. After 5 attempts it moves to the dead-letter queue, which you read like any other:
 `client.subscribe("emails.dlq")` ([ADR 0011](docs/decisions/0011-retries-and-dead-letters.md)).
 
+When consumers fall too far behind, `publish()` raises `QueueFullError` instead of letting the
+broker run out of memory. Nothing was stored, so wait and try again
+([ADR 0012](docs/decisions/0012-refuse-publishes-when-full.md)).
+
 An `OK` for a publish means the message is in the write-ahead log and fsynced, so it survives a
 crash and a restart ([ADR 0009](docs/decisions/0009-write-ahead-log.md)). If the log is damaged
 anywhere but its last record, the broker refuses to start rather than guess.

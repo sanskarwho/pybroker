@@ -127,6 +127,7 @@ Decoding is strict. A message that breaks any of these rules is rejected:
 | `UNKNOWN_COMMAND` | no | `cmd` names no known command. |
 | `BAD_FIELD` | no | A field is missing, unknown, of the wrong type, or out of range. |
 | `QUEUE_LIMIT` | no | `PUBLISH` or `SUBSCRIBE` named a new queue, but `max_queues` queues already exist. The command was not carried out ([ADR 0004](decisions/0004-create-queues-on-first-use.md)). |
+| `QUEUE_FULL` | no | `PUBLISH` would take its queue past `max_queue_messages` or the broker past `max_pending_bytes`. Nothing was stored, so repeating it later is safe ([ADR 0012](decisions/0012-refuse-publishes-when-full.md)). |
 | `UNKNOWN_MESSAGE` | no | `ACK` or `NACK` named a message that is not in flight to this connection: unknown, already acked, never delivered, or delivered to another connection ([ADR 0006](decisions/0006-delivery-and-ack-rules.md)). The command was not carried out. |
 
 Later components will add their own codes.
