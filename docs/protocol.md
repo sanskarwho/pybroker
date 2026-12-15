@@ -41,7 +41,7 @@ between. The broker does not require rids to be unique; that is the client's bus
 | Command | Fields | Success reply |
 |---|---|---|
 | `HELLO` | `rid`, `version` (must be `1`) | `OK` with `version` |
-| `PUBLISH` | `rid`, `queue`, `body`, optional `id` | `OK` with the message `id` |
+| `PUBLISH` | `rid`, `queue`, `body`, optional `id` and `delay_ms` (0 to 31536000000) | `OK` with the message `id` |
 | `SUBSCRIBE` | `rid`, `queue`, `prefetch` (1 to 65535) | `OK`, then `DELIVER` frames arrive |
 | `ACK` | `rid`, `id` | `OK` |
 | `NACK` | `rid`, `id`, `requeue` (`true` or `false`) | `OK` |
@@ -56,6 +56,9 @@ between. The broker does not require rids to be unique; that is the client's bus
 - `id` on `PUBLISH` is an optional producer-chosen message id. It is validated and passed through
   but not yet used. It exists so the broker can later drop duplicates caused by producer retries
   (see the crash table in `architecture.md`) without a protocol change.
+- `delay_ms` on `PUBLISH` holds the message back. The `OK` still comes as soon as it is stored, and it
+  is delivered no earlier than that many milliseconds later, even if the broker restarts in
+  between ([ADR 0013](decisions/0013-delayed-messages.md)).
 - The `OK` for `PUBLISH` is the promise that the message is safely stored: its record is in the
   write-ahead log, fsynced under the default `--fsync always`. The `OK` for `ACK` (and for
   `NACK` without requeue) means the same for the ack: the message will not return to its queue,

@@ -23,6 +23,7 @@ command may have half happened.
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Iterable
 from typing import Protocol, assert_never
 
@@ -138,12 +139,14 @@ class Broker:
             # topic routing ever returns more, because the OK has room for only
             # one id and fan-out needs its own design.
             (queue,) = self.router.route(command.queue)
-            message = Message(id=message_id, queue=queue, body=command.body)
+            # A moment, not a duration, so that time the broker spends down counts.
+            due_ms = time.time_ns() // 1_000_000 + command.delay_ms if command.delay_ms else None
+            message = Message(id=message_id, queue=queue, body=command.body, due_ms=due_ms)
             # Durable before it is queued: a consumer never works on a message
             # that a crash could still make vanish. Durable before the OK: that
             # is what the OK promises.
             _failpoints.crash_at("publish.before_add")
-            await self._log.write(AddRecord(message.id, queue, message.body))
+            await self._log.write(AddRecord(message.id, queue, message.body, due_ms))
             _failpoints.crash_at("publish.after_add")
         except BaseException:  # including a cancelled command
             self.limits.release(message_id)

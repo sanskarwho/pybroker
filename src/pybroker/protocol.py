@@ -140,6 +140,7 @@ SUPPORTED_VERSIONS = frozenset({PROTOCOL_VERSION})
 
 MAX_RID = 2**63 - 1
 MAX_PREFETCH = 65_535
+MAX_DELAY_MS = 365 * 24 * 60 * 60 * 1000  # one year
 MAX_NAME_LENGTH = 255
 
 # Queue names and message ids. Queue names may one day become file names (today
@@ -167,12 +168,16 @@ class Publish:
     ``id`` is optional and chosen by the producer. It is validated and passed
     through, but not used yet: it exists so de-duplication of producer retries can
     be added later without changing the protocol.
+
+    ``delay_ms`` holds the message back: it is stored now and delivered no
+    earlier than that many milliseconds later (ADR 0013).
     """
 
     rid: int
     queue: str
     body: JsonValue
     id: str | None = None
+    delay_ms: int = 0
 
 
 @dataclass(frozen=True)
@@ -394,12 +399,13 @@ def _decode_hello(obj: dict[str, Any]) -> Hello:
 
 
 def _decode_publish(obj: dict[str, Any]) -> Publish:
-    _check_keys(obj, "PUBLISH", {"rid", "queue", "body"}, {"id"})
+    _check_keys(obj, "PUBLISH", {"rid", "queue", "body"}, {"id", "delay_ms"})
     return Publish(
         rid=_rid(obj),
         queue=_name(obj, "queue"),
         body=obj["body"],
         id=_name(obj, "id") if "id" in obj else None,
+        delay_ms=_int(obj, "delay_ms", minimum=0, maximum=MAX_DELAY_MS) if "delay_ms" in obj else 0,
     )
 
 
@@ -465,6 +471,8 @@ def encode_command(command: Command) -> bytes:
             }
             if command.id is not None:
                 obj["id"] = command.id
+            if command.delay_ms:
+                obj["delay_ms"] = command.delay_ms
         case Subscribe():
             obj = {
                 "cmd": "SUBSCRIBE",
