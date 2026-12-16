@@ -133,6 +133,23 @@ See what it is doing, with rates per second ([ADR 0015](docs/decisions/0015-stat
 pybroker stats --watch 2       # or --json
 ```
 
+## Performance
+
+On one laptop (Intel i5-12450H, SSD, Windows 11, Python 3.12), with bodies of about 230 bytes, median of 5 runs:
+
+| fsync policy | 1 producer | 10 producers | 100 producers |
+|---|---|---|---|
+| `always` (default) | 598 msg/s | 5,864 msg/s | 11,301 msg/s |
+| `batch` | 933 msg/s | 6,873 msg/s | 11,675 msg/s |
+| `never` | 2,906 msg/s | 7,160 msg/s | 11,782 msg/s |
+| `always` and 1 replica | 509 msg/s | 3,508 msg/s | 9,745 msg/s |
+
+One producer waits for an fsync per message. Many producers share each fsync (group commit), so under load
+the safe default is almost as fast as no fsync at all. Latencies, consumers, recovery times and the limits of these
+numbers are in [benchmarks/README.md](benchmarks/README.md).
+
+## Durability
+
 An `OK` for a publish means the message is in the write-ahead log and fsynced, so it survives a
 crash and a restart ([ADR 0009](docs/decisions/0009-write-ahead-log.md)). If the log is damaged
 anywhere but its last record, the broker refuses to start rather than guess.
