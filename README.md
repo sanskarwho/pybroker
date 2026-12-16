@@ -4,7 +4,8 @@ A durable message broker written in pure Python. Producers publish messages to n
 consumers receive and acknowledge them, and the broker keeps every unacknowledged message safe
 on disk so a crash does not lose work.
 
-> **Status: in development.** Features below are ticked only when they are built and tested.
+> **Status: complete.** Every feature below is built and tested. It is a learning project, not a replacement
+> for RabbitMQ: failover is manual, and everything is held in memory as well as on disk.
 
 ## Why this exists
 
@@ -47,12 +48,15 @@ Reliability
 - [x] Log compaction
 - [x] Ack timeouts, retries with backoff, dead-letter queue
 - [x] Prefetch limits and backpressure
-- [ ] Delayed messages
+- [x] Delayed messages
 
 Extras
-- [ ] Topic routing and consumer groups
-- [ ] Stats endpoint
-- [ ] Benchmarks
+- [x] Topic routing and consumer groups
+- [x] Stats endpoint
+- [x] TLS and token authentication
+- [x] Replication to followers, with manual failover
+- [x] Tests that kill the broker at chosen and at random moments
+- [x] Benchmarks
 
 ## Quickstart
 
