@@ -1,8 +1,16 @@
-# pybroker
+# PyBroker
 
-A durable message broker written in pure Python. Producers publish messages to named queues,
-consumers receive and acknowledge them, and the broker keeps every unacknowledged message safe
-on disk so a crash does not lose work.
+[![CI](https://github.com/sanskarwho/pybroker/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sanskarwho/pybroker/actions/workflows/ci.yml)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+A durable message broker written from scratch in pure Python, with no runtime dependencies.
+Producers publish messages to named queues, and consumers receive and acknowledge them. With the
+default settings, a confirmed message is on disk before the producer hears "OK", so it survives a crash.
+
+- **Fast with safe defaults:** 11,301 messages/s with 100 producers, every message fsynced before it is confirmed.
+- **Tested by breaking it:** no confirmed message was lost across 60 random kills and 40 forced failovers.
+- **Documented decisions:** [17 short records](docs/decisions/) explain each design choice and its trade-offs.
 
 > **Status: complete.** Every feature below is built and tested. It is a learning project, not a replacement
 > for RabbitMQ: failover is manual, and everything is held in memory as well as on disk.
